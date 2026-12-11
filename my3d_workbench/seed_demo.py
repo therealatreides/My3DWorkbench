@@ -1,19 +1,19 @@
 """Optional demo data (SEED_DEMO=1 python run.py). Idempotent."""
-from . import db
+from . import db, filament_store
 
 
 def seed_demo(app):
     with app.app_context():
-        if db.query_one("SELECT 1 FROM filaments LIMIT 1"):
-            return  # already seeded
-        db.execute(
-            """INSERT INTO filaments (color_name, type, brand, purchase_link,
-                                      spool_weight_g, cost_per_spool, current_stock_g, notes)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            ("Cobalt Blue", "PLA", "Generic", "https://example.com/spool",
-             1000, 20.0, 1250, "Demo spool"),
-        )
-        fid = db.query_one("SELECT MAX(id) v FROM filaments")["v"]
+        # Only a completely empty workbench gets demo data: checking one table
+        # would re-add the demo model and printer after the user deleted spools.
+        if any(db.query_one(f"SELECT 1 FROM {table} LIMIT 1")
+               for table in ("filaments", "models", "printers")):
+            return
+        fid = filament_store.save(db.get_db(), {
+            "color_name": "Cobalt Blue", "type": "PLA", "brand": "Generic",
+            "purchase_link": "https://example.com/spool", "spool_weight_g": 1000,
+            "cost_per_spool": 20.0, "current_stock_g": 1250, "image_path": "",
+            "notes": "Demo spool", "hex_color": "", "bed_temp_c": 0, "nozzle_temp_c": 0})
         db.execute(
             """INSERT INTO models (name, purpose, description, filament_amount_g,
                                    print_time_hr, labor_min, notes)

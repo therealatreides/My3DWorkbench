@@ -1,0 +1,334 @@
+{
+  "resources": [
+    {
+      "category": "Find Printable Models",
+      "name": "Printables",
+      "url": "https://www.printables.com/",
+      "description": "Community models and print profiles from Prusa."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "MakerWorld",
+      "url": "https://makerworld.com/",
+      "description": "Bambu Lab's model library and print profiles."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "Thingiverse",
+      "url": "https://www.thingiverse.com/",
+      "description": "A long-standing community repository of printable designs."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "Cults3D",
+      "url": "https://cults3d.com/",
+      "description": "Free and paid designs from independent creators."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "MyMiniFactory",
+      "url": "https://www.myminifactory.com/",
+      "description": "Curated printable models, including premium creator stores."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "Thangs",
+      "url": "https://thangs.com/",
+      "description": "Model discovery and a geometric search engine."
+    },
+    {
+      "category": "Find Printable Models",
+      "name": "Yeggi",
+      "url": "https://www.yeggi.com/",
+      "description": "Searches models across many 3D-printing repositories."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "Tinkercad",
+      "url": "https://www.tinkercad.com/",
+      "description": "Approachable browser-based CAD for simple custom designs."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "Onshape",
+      "url": "https://www.onshape.com/",
+      "description": "Cloud CAD with a free plan for public projects."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "Blender",
+      "url": "https://www.blender.org/",
+      "description": "Free, open-source 3D modeling and sculpting software."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "FreeCAD",
+      "url": "https://www.freecad.org/",
+      "description": "Free, open-source parametric CAD."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "Ultimaker Cura",
+      "url": "https://ultimaker.com/software/ultimaker-cura/",
+      "description": "Free, open-source slicing software."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "PrusaSlicer",
+      "url": "https://www.prusa3d.com/page/prusaslicer_424/",
+      "description": "Free, open-source slicer with broad printer support."
+    },
+    {
+      "category": "Design and Prepare",
+      "name": "OrcaSlicer",
+      "url": "https://github.com/SoftFever/OrcaSlicer",
+      "description": "Open-source slicer with calibration tools and printer profiles."
+    },
+    {
+      "category": "Learn and Troubleshoot",
+      "name": "All3DP",
+      "url": "https://all3dp.com/",
+      "description": "Guides, reviews, buying advice, and troubleshooting articles."
+    },
+    {
+      "category": "Learn and Troubleshoot",
+      "name": "Teaching Tech",
+      "url": "https://teachingtechyt.github.io/",
+      "description": "Printer calibration guides and interactive tuning tools."
+    },
+    {
+      "category": "Learn and Troubleshoot",
+      "name": "Ellis' Print Tuning Guide",
+      "url": "https://ellis3dp.com/Print-Tuning-Guide/",
+      "description": "Practical tuning guidance for high-quality FDM prints."
+    },
+    {
+      "category": "Learn and Troubleshoot",
+      "name": "3D Printing Stack Exchange",
+      "url": "https://3dprinting.stackexchange.com/",
+      "description": "Question-and-answer community for 3D-printing problems."
+    },
+    {
+      "category": "Filament and Color",
+      "name": "FilamentColors",
+      "url": "https://filamentcolors.xyz/library/",
+      "description": "Browse and compare filament colors across brands."
+    },
+    {
+      "category": "Filament and Color",
+      "name": "3D Filament Profiles",
+      "url": "https://3dfilamentprofiles.com/",
+      "description": "Community print profiles and settings for specific filaments."
+    },
+    {
+      "category": "Filament and Color",
+      "name": "Layerpaint Color Matcher",
+      "url": "https://layerpaint.app/tools/filament-color-matcher",
+      "description": "Find close filament colors among participating brands."
+    },
+    {
+      "category": "Firmware and Control",
+      "name": "Klipper",
+      "url": "https://www.klipper3d.org/",
+      "description": "Open-source firmware for fast, configurable printer control."
+    },
+    {
+      "category": "Firmware and Control",
+      "name": "OctoPrint",
+      "url": "https://octoprint.org/",
+      "description": "Control and monitor a printer from a web interface."
+    },
+    {
+      "category": "Model Search",
+      "name": "SeekSTL",
+      "url": "https://seekstl.com/",
+      "description": "SeekStl - Find 3D Printer Files, STL 3D Models"
+    },
+    {
+      "category": "Model Search",
+      "name": "STLBase",
+      "url": "https://stlbase.com/",
+      "description": "STLBase - 3D Printer STL Search Engine"
+    },
+    {
+      "category": "Model Search",
+      "name": "STLFinder",
+      "url": "https://www.stlfinder.com/",
+      "description": "STLFinder - The 3d models search engine"
+    },
+    {
+      "category": "Model Search",
+      "name": "STLRepo",
+      "url": "https://www.stlrepo.com/",
+      "description": "STLRepo - 3D Printer Files Search Engine"
+    },
+    {
+      "category": "Model Search",
+      "name": "trOfp",
+      "url": "https://trofp.com/",
+      "description": "Search engine for 3D printable models — trOfp"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Makerworld - Model Database",
+      "url": "https://makerworld.com/en/3d-models",
+      "description": "Makerworld - Model Database"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "MakerOnline",
+      "url": "https://makeronline.com/en/",
+      "description": "Makeronline: Download Free 3D Printing Models and Print Now"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Instructables",
+      "url": "https://www.instructables.com/",
+      "description": "Yours for the making - Instructables"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "GrabCAD",
+      "url": "https://grabcad.com/library",
+      "description": "Popular models | 3D CAD Model Collection | GrabCAD Community Library"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "NASA 3D Resources",
+      "url": "https://nasa3d.arc.nasa.gov/models/printable",
+      "description": "Models | 3D Resources"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "NIH 3D",
+      "url": "https://3d.nih.gov/",
+      "description": "NIH 3D"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Pinshape",
+      "url": "https://pinshape.com/",
+      "description": "Free 3D Printable Files and Designs | Pinshape"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Free3D",
+      "url": "https://free3d.com/",
+      "description": "3D Models for Free - Free3D.com"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "3DExport",
+      "url": "https://3dexport.com/",
+      "description": "3DExport - 3D Model Marketplace / 3D Printing / Low-poly / VR / AR"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "CGTrader",
+      "url": "https://www.cgtrader.com/",
+      "description": "CGTrader - 3D Models for VR / AR and CG projects"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "TurboSquid",
+      "url": "https://www.turbosquid.com/",
+      "description": "3D Models for Professionals :: TurboSquid"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Sketchfab",
+      "url": "https://sketchfab.com/",
+      "description": "Sketchfab - The best 3D viewer on the web"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "3Dfindit",
+      "url": "https://www.3dfindit.com/en/",
+      "description": "CAD content platform for engineers, architects, purchasers"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Trending 3D models free to download | Thangs",
+      "url": "https://thangs.com/?sort=trending",
+      "description": "Trending 3D models free to download | Thangs"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "YouMagine",
+      "url": "https://youmagine.com/",
+      "description": "YouMagine - A Community for RC Creators & Makers | YouMagine"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Zortrax Library",
+      "url": "https://library.zortrax.com/tag/zortrax/",
+      "description": "Zortrax 3D Models – Zortrax Library"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Nikko Industries Library",
+      "url": "https://nikkoindustriesmembership.com/nikko-industry-library/",
+      "description": "Nikko Industries Library – Nikko Industries"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "STLFLIX",
+      "url": "https://www.stlflix.com/",
+      "description": "STLFLIX | Join The Ultimate STL Subscription."
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Loot Studios",
+      "url": "https://lootstudios.com/",
+      "description": "High Quality STL Files – Loot Studios"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Mito3D",
+      "url": "https://mito3d.com/",
+      "description": "Download Free & Premium 3D STL Models - Mito3D"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "McGybeer",
+      "url": "https://www.mcgybeer.xyz/",
+      "description": "McGybeer"
+    },
+    {
+      "category": "Filament and Color",
+      "name": "3D Filament Profiles",
+      "url": "https://3dfilamentprofiles.com/filament/details/93",
+      "description": "Elegoo PLA+/Pro High Speed Black | 3D Filament Profiles – Search, Compare, and Track Filaments"
+    },
+    {
+      "category": "Design References",
+      "name": "SportsLogos.net",
+      "url": "https://www.sportslogos.net/logos/list_by_team/712/Iowa-Hawkeyes-Logos/",
+      "description": "Iowa Hawkeyes Logos History - NCAA Division I i-m (NCAA i-m) - Chris Creamer's Sports Logos Page - SportsLogos.Net"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "Creality Cloud",
+      "url": "https://www.crealitycloud.com/model-category/3d-print-all",
+      "description": "Free 3D Models & STL Files Download | Creality Cloud"
+    },
+    {
+      "category": "Tools",
+      "name": "LayerMate",
+      "url": "https://www.layermate.app/",
+      "description": "LayerMate — 3D Print File Organizer & STL Library"
+    },
+    {
+      "category": "Model Libraries",
+      "name": "MakeRoad",
+      "url": "https://www.makeroad.com/printable_3D_model",
+      "description": "Download Free STL/3MF Files of 3D Printing Models - MakeRoad"
+    },
+    {
+      "category": "Print Profiles",
+      "name": "Print Profiles",
+      "url": "https://printprofiles.org/",
+      "description": "Print Profiles - Coming Soon"
+    }
+  ]
+}

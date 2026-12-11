@@ -48,17 +48,21 @@ def main(app=None):
     if app is None:
         app = create_app()
 
-    try:
-        # waitress is a solid, dependency-light production server (also good on a Pi).
-        from waitress import serve
+    # waitress is a *required* runtime dependency (see pyproject.toml): a solid,
+    # dependency-light production WSGI server (also good on a Pi). Deliberately
+    # **no** dev-server fallback here: quietly booting the Flask dev server on
+    # 0.0.0.0 is a footgun, so if waitress is somehow absent (a hand-built venv
+    # with only Flask, say) the launcher should fail loudly at startup instead
+    # of silently downgrading.
+    from waitress import serve
 
-        print(f" * My 3D Workbench is up (waitress)   ->  http://{host}:{port}")
-        print(" * Press Ctrl+C to stop (or use your service manager to stop it).")
-        serve(app, host=host, port=port, threads=8)
-    except ImportError:
-        print(" * waitress not installed — using the Flask dev server.")
-        print(f" * My 3D Workbench is up (dev)        ->  http://{host}:{port}")
-        app.run(host=host, port=port, debug=os.environ.get("FLASK_DEBUG") == "1")
+    print(f" * My 3D Workbench is up (waitress)   ->  http://{host}:{port}")
+    # Where the user's data actually lives (env vars can pin these anywhere --
+    # make it visible instead of guessing):
+    print(f" * database:                          ->  {app.config['DATABASE_PATH']}")
+    print(f" * uploads:                           ->  {app.config['UPLOAD_FOLDER']}")
+    print(" * Press Ctrl+C to stop (or use your service manager to stop it).")
+    serve(app, host=host, port=port, threads=8)
 
 
 if __name__ == "__main__":

@@ -46,9 +46,9 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function money(n, currency) {
-  const code = (currency && currency !== "USD")
-    ? currency
-    : (App.state.currency && App.state.currency !== "USD" ? App.state.currency : "USD");
+  const candidate = currency || App.state.currency;
+  // Older databases may contain free-form display currency values.
+  const code = /^[A-Z]{3}$/.test(candidate) ? candidate : "USD";
   const sym = code === "USD" ? "$" : code + " ";
   const v = Number(n);
   if (!isFinite(v)) return "—";
@@ -89,6 +89,31 @@ function openModal(html, wide = false) {
   return $(".modal", root);
 }
 function closeModal() { $("#modal-root").innerHTML = ""; }
+
+/* Run a save once at a time. The submit buttons stay disabled while it is
+   pending, so a double-click or a repeated Enter cannot create the same row
+   twice. Returns the task's result (undefined if a save was already running). */
+async function submitOnce(form, task) {
+  if (form.dataset.busy === "1") return undefined;
+  form.dataset.busy = "1";
+  const buttons = [...form.querySelectorAll("button[type=submit]")];
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    return await task();
+  } finally {
+    delete form.dataset.busy;
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+/* Ask before saving something that matches an existing record. `url` is a
+   /matches endpoint (the server decides what "matches" means); if the check
+   itself fails the save is not blocked. */
+async function confirmNoMatch(url, describe) {
+  let matches;
+  try { matches = await api.get(url); } catch { return true; }
+  return !matches.length || confirm(describe(matches));
+}
 
 /* Single global Esc listener — no per-modal binding, no leaks. */
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });

@@ -5,6 +5,7 @@ import sys
 from flask import Flask
 
 from . import db as database
+from . import netguard, resource_store
 from .errors import APIError
 from .routes import core, filaments, models, printers, settings
 
@@ -53,12 +54,18 @@ def create_app(config_overrides=None):
 
     os.makedirs(app.config["DATA_DIR"], exist_ok=True)
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
+    resources_dir = os.path.dirname(app.config["DATABASE_PATH"])
+    app.config["RESOURCES_PATH"] = resource_store.ensure_resource_file(resources_dir, pkg_dir)
     database.init_app(app)
     if os.environ.get("SEED_DEMO") == "1":
         from .seed_demo import seed_demo
         seed_demo(app)
 
     app.teardown_appcontext(database.close_db)
+
+    # Local-network-only: any client whose source IP is not a loopback /
+    # private / link-local address gets a 403 before a route runs.
+    netguard.install(app)
 
     app.register_blueprint(core.bp)         # /, /uploads/*, /api/health
     app.register_blueprint(filaments.bp)    # /api/filaments

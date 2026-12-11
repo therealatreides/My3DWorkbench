@@ -6,14 +6,15 @@ a single FormData post).
 """
 import math
 import os
-import re
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import date
 
 from flask import current_app, request
 
 from .errors import APIError
+from .fields import HEX_COLOR_RE, ISO_DATE_RE, WEB_LINK_RE, normalize_hex  # noqa: F401  (re-exported)
 
 ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
@@ -102,7 +103,7 @@ def int_list_field(name, default=()):
 # an ``href`` in the UI — only plain http(s) links are acceptable there, so
 # ``javascript:`` / ``data:`` / ``vbscript:`` co. are rejected at the boundary
 # (a stored script-scheme link is a stored-XSS vector once someone clicks it).
-WEB_LINK_RE = re.compile(r"^https?://", re.IGNORECASE)
+# (Regex kept in the pure .fields module so the CSV importer can share it.)
 
 
 def web_link_field(name, default="", required=False, max_len=500):
@@ -113,12 +114,9 @@ def web_link_field(name, default="", required=False, max_len=500):
     return text
 
 
-# Stored hex colors are rendered straight into a CSS ``background`` value in
-# the UI, so the only shapes a stored value may mean are: six hex digits,
-# optionally preceded by '#'. Three-digit values ('abc') and non-hex junk
-# ('zzz') are ambiguous or meaningless — both are rejected at the boundary
-# rather than stored.
-HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+# Stored hex colors are 6 hex digits, optionally preceded with '#' — the
+# acceptance regex (HEX_COLOR_RE) lives in the pure .fields module so the
+# CSV importer shares the exact same rules.
 
 
 def hex_color_field(name, default=""):
@@ -132,15 +130,14 @@ def hex_color_field(name, default=""):
     if not HEX_COLOR_RE.match(text):
         raise APIError(
             f"Field '{name}' must be a 6-digit hex color like #1a2b3c (or left blank).")
-    return "#" + text.lstrip("#").lower()
+    return normalize_hex(text)
 
 
-# Dates are stored in SQLite's textual convention, 'YYYY-MM-DD' (the same form
+# Dates are stored in SQLite's textual convention, 'YYYY-MM-DD' (see .fields.ISO_DATE_RE,
 # <input type="date"> sends), so a stored value is always sortable and the
 # shape is what it looks like. Anything else — a different order, a time,
 # a non-calendar date like Feb 30 — is rejected at the boundary, and we
 # never re-interpret the user's date.
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def date_field(name, default=""):
@@ -207,6 +204,20 @@ def save_image(subdir):
     safe_name = f"{uuid.uuid4().hex}{ext}"
     file.save(os.path.join(folder, safe_name))
     return f"{subdir}/{safe_name}"
+
+
+@contextmanager
+def image_replacement(old_path, new_path):
+    """Keep the old image until the enclosed database write commits."""
+    try:
+        yield
+    except Exception:
+        if new_path != old_path:
+            delete_upload(new_path)
+        raise
+    else:
+        if new_path != old_path:
+            delete_upload(old_path)
 
 
 def delete_upload(rel_path):

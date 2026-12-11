@@ -22,6 +22,8 @@ import sqlite3
 
 from flask import current_app, g
 
+from . import filament_store
+
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
@@ -30,9 +32,18 @@ from flask import current_app, g
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 
+CREATE TABLE IF NOT EXISTS filament_brands (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS filament_materials (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE
+);
+
 -- Central spool inventory (in-stock and out-of-stock spools alike).
 CREATE TABLE IF NOT EXISTS filaments (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_id        INTEGER REFERENCES filament_brands(id) ON DELETE RESTRICT,
+    material_id     INTEGER REFERENCES filament_materials(id) ON DELETE RESTRICT,
     color_name      TEXT    NOT NULL,               -- e.g. "Cobalt Blue"
     type            TEXT    NOT NULL,               -- PLA / PETG / ASA / ABS / TPU ...
     brand           TEXT    NOT NULL DEFAULT '',
@@ -136,31 +147,31 @@ CREATE TABLE IF NOT EXISTS printer_settings (
 """
 
 # ---------------------------------------------------------------------------
-# Seed data — global defaults transcribed from the "Adv. Inputs" sheet.
+# Seed data — the fixed registry of global cost & maintenance defaults.
 # (INSERT OR IGNORE => seeding only happens the very first time the app runs;
 # user edits are preserved across restarts.)
 # ---------------------------------------------------------------------------
 SEED_SETTINGS = [
     ("material_efficiency_factor", "1.1",
-     "Multiplier applied to filament usage to cover waste & support material (sheet: Adv. Inputs C4)."),
+     "Multiplier applied to filament usage to cover waste & support material."),
     ("labor_hourly_rate", "20",
-     "Labor cost for post-processing / fulfillment, currency per hour (sheet: Adv. Inputs C6)."),
+     "Labor cost for post-processing / fulfillment, currency per hour."),
     ("printer_cost", "499",
-     "Purchase price of the 3D printer (sheet: Adv. Inputs C12)."),
+     "Purchase price of the 3D printer."),
     ("additional_upfront_cost", "100",
-     "Cost of upgrades made when the printer was brought up to speed (sheet: Adv. Inputs C14)."),
+     "Cost of upgrades made when the printer was brought up to speed."),
     ("annual_maintenance_cost", "75",
-     "Estimated repair & maintenance cost per year (sheet: Adv. Inputs C18)."),
+     "Estimated repair & maintenance cost per year."),
     ("estimated_life_years", "3",
-     "Expected useful life of the printer, in years (sheet: Adv. Inputs C23)."),
+     "Expected useful life of the printer, in years."),
     ("estimated_uptime_fraction", "0.5",
-     "Fraction of the year the printer is actually printing, 0-1. 0.5 = 50% (sheet: Adv. Inputs C25)."),
+     "Fraction of the year the printer is actually printing, 0-1. 0.5 = 50%."),
     ("power_consumption_watts", "150",
-     "Average power draw while printing, in watts (sheet: Adv. Inputs C28)."),
+     "Average power draw while printing, in watts."),
     ("electricity_cost_kwh", "0.10643",
-     "Electricity rate, currency per KWh (sheet: Adv. Inputs C30)."),
+     "Electricity rate, currency per KWh."),
     ("printer_cost_buffer_factor", "1.3",
-     "Safety buffer multiplied onto the machine rate to cover unforeseen costs (sheet: Adv. Inputs C31)."),
+     "Safety buffer multiplied onto the machine rate to cover unforeseen costs."),
     ("print_time_rate_override", "",
      "Optional: force the machine rate (currency per print-hour) to a fixed value. Leave blank to compute it automatically."),
     ("currency_code", "USD",
@@ -170,6 +181,37 @@ SEED_SETTINGS = [
      "The Printers tab flags any printer whose last maintenance is older than this. "
      "Whole number of days, e.g. 45 — blank turns the flag off."),
 ]
+
+
+# Descriptions that changed when the "source worksheet" note was dropped from
+# the Settings page. On a database created before that change the stored text
+# still carries the note; each key maps to that old default so it can be
+# rebased onto the current one (see _rebase_setting_descriptions). A row is
+# only rewritten when it still matches the old default verbatim, so anything
+# the user customised is left exactly as they left it. Fresh installs never hit
+# this path (they seed the clean text directly).
+_LEGACY_SETTING_DESCRIPTIONS = {
+    "material_efficiency_factor":
+        "Multiplier applied to filament usage to cover waste & support material (sheet: Adv. Inputs C4).",
+    "labor_hourly_rate":
+        "Labor cost for post-processing / fulfillment, currency per hour (sheet: Adv. Inputs C6).",
+    "printer_cost":
+        "Purchase price of the 3D printer (sheet: Adv. Inputs C12).",
+    "additional_upfront_cost":
+        "Cost of upgrades made when the printer was brought up to speed (sheet: Adv. Inputs C14).",
+    "annual_maintenance_cost":
+        "Estimated repair & maintenance cost per year (sheet: Adv. Inputs C18).",
+    "estimated_life_years":
+        "Expected useful life of the printer, in years (sheet: Adv. Inputs C23).",
+    "estimated_uptime_fraction":
+        "Fraction of the year the printer is actually printing, 0-1. 0.5 = 50% (sheet: Adv. Inputs C25).",
+    "power_consumption_watts":
+        "Average power draw while printing, in watts (sheet: Adv. Inputs C28).",
+    "electricity_cost_kwh":
+        "Electricity rate, currency per KWh (sheet: Adv. Inputs C30).",
+    "printer_cost_buffer_factor":
+        "Safety buffer multiplied onto the machine rate to cover unforeseen costs (sheet: Adv. Inputs C31).",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +230,8 @@ def _connect(db_path):
 # onto the legacy table on every start; a duplicate-column error means the
 # column is already there (or was added last run) and is safe to ignore.
 SCHEMA_MIGRATIONS = (
+    ("brand_id", "ALTER TABLE filaments ADD COLUMN brand_id INTEGER REFERENCES filament_brands(id) ON DELETE RESTRICT"),
+    ("material_id", "ALTER TABLE filaments ADD COLUMN material_id INTEGER REFERENCES filament_materials(id) ON DELETE RESTRICT"),
     ("hex_color", "ALTER TABLE filaments ADD COLUMN hex_color TEXT NOT NULL DEFAULT ''"),
     ("bed_temp_c", "ALTER TABLE filaments ADD COLUMN bed_temp_c REAL NOT NULL DEFAULT 0"),
     ("nozzle_temp_c", "ALTER TABLE filaments ADD COLUMN nozzle_temp_c REAL NOT NULL DEFAULT 0"),
@@ -205,6 +249,23 @@ def _apply_migrations(conn):
                 raise
 
 
+def _rebase_setting_descriptions(conn):
+    """Drop the removed \u0027source worksheet\u0027 note from stored default descriptions.
+
+    Idempotent (a no-op once a row has been updated) and edit-preserving: only
+    rows whose description still equals the old default are rewritten, so a
+    user\u0027s own edit is never clobbered on a later start.
+    """
+    current = {key: desc for key, _value, desc in SEED_SETTINGS}
+    for key, old_desc in _LEGACY_SETTING_DESCRIPTIONS.items():
+        if key not in current:
+            continue
+        conn.execute(
+            "UPDATE settings SET description = ? WHERE key = ? AND description = ?",
+            (current[key], key, old_desc),
+        )
+
+
 def init_app(app):
     """Create the schema (if needed) and seed default settings. Idempotent."""
     db_path = app.config["DATABASE_PATH"]
@@ -213,10 +274,12 @@ def init_app(app):
     try:
         conn.executescript(SCHEMA)
         _apply_migrations(conn)
+        filament_store.backfill(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO settings (key, value, description) VALUES (?, ?, ?)",
             SEED_SETTINGS,
         )
+        _rebase_setting_descriptions(conn)
         conn.commit()
     finally:
         conn.close()

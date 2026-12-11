@@ -5,6 +5,7 @@ from flask import Blueprint, jsonify, request
 
 from .. import cost as cost_engine
 from .. import db
+from .. import names
 from .. import api_helpers as helpers
 from ..errors import APIError
 
@@ -161,7 +162,7 @@ def _parse_payload():
         raise APIError("'filament_grams' keys must be filament ids and values finite numbers.")
 
     data = {
-        "name": helpers.str_field("name", required=True),
+        "name": _model_name(),
         "purpose": _normalize_purpose(helpers.str_field("purpose", default="Personal")),
         "description": helpers.str_field("description", max_len=2000),
         # capped like the material line items: the products the cost engine
@@ -233,26 +234,22 @@ def _parse_materials():
     return out
 
 
-def _write_links(mid, filament_ids, filament_grams):
-    conn = db.get_db()
+def _write_links(conn, mid, filament_ids, filament_grams):
     conn.execute("DELETE FROM model_filaments WHERE model_id = ?", (mid,))
     for fid in filament_ids:
         conn.execute(
             "INSERT OR REPLACE INTO model_filaments (model_id, filament_id, grams) VALUES (?,?,?)",
             (mid, fid, filament_grams.get(fid))
         )
-    conn.commit()
 
 
-def _write_materials(mid, materials):
+def _write_materials(conn, mid, materials):
     """Replace the model's material line items with the parsed list."""
-    conn = db.get_db()
     conn.execute("DELETE FROM model_materials WHERE model_id = ?", (mid,))
     for m in materials:
         conn.execute(
             "INSERT INTO model_materials (model_id, description, quantity, unit_cost) "
             "VALUES (?,?,?,?)", (mid, m["description"], m["quantity"], m["unit_cost"]))
-    conn.commit()
 
 
 @bp.get("")
@@ -281,18 +278,42 @@ def list_models():
     return jsonify(out)
 
 
+def _model_name():
+    """Required name, normalized like every saved name."""
+    text = names.display_name(helpers.str_field("name", required=True))
+    if not text:
+        raise APIError("Field 'name' is required.")
+    return text
+
+
+@bp.get("/matches")
+def matching_models():
+    """Models whose name matches ?name= (case, spacing and accent-encoding
+    insensitive). With ?editing_id= that model is ignored, and nothing is
+    reported when the edit keeps its own name. Used to warn before a second
+    model with the same name is created or renamed into existence."""
+    wanted = names.match_key(request.args.get("name", ""))
+    editing = request.args.get("editing_id", type=int)
+    rows = db.query_all("SELECT id, name FROM models ORDER BY id")
+    if not wanted or any(r["id"] == editing and names.match_key(r["name"]) == wanted for r in rows):
+        return jsonify([])
+    return jsonify([{"id": r["id"], "name": r["name"]}
+                    for r in rows if r["id"] != editing and names.match_key(r["name"]) == wanted])
+
+
 @bp.post("")
 def create_model():
     data = _parse_payload()
-    cur = db.execute(
-        """INSERT INTO models (name, purpose, description, filament_amount_g,
-                               print_time_hr, labor_min, image_path, notes)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (data["name"], data["purpose"], data["description"], data["filament_amount_g"],
-         data["print_time_hr"], data["labor_min"], data["image_path"], data["notes"]))
-    new_id = cur.lastrowid
-    _write_links(new_id, data["filament_ids"], data["filament_grams"])
-    _write_materials(new_id, data["materials"])
+    with helpers.image_replacement("", data["image_path"]), db.get_db() as conn:
+        cur = conn.execute(
+            """INSERT INTO models (name, purpose, description, filament_amount_g,
+                                   print_time_hr, labor_min, image_path, notes)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (data["name"], data["purpose"], data["description"], data["filament_amount_g"],
+             data["print_time_hr"], data["labor_min"], data["image_path"], data["notes"]))
+        new_id = cur.lastrowid
+        _write_links(conn, new_id, data["filament_ids"], data["filament_grams"])
+        _write_materials(conn, new_id, data["materials"])
     return jsonify(_detail(new_id)), 201
 
 
@@ -309,16 +330,15 @@ def update_model(mid):
     data = _parse_payload()
     if not data["image_path"] and existing["image_path"]:
         data["image_path"] = existing["image_path"]
-    if data["image_path"] != existing["image_path"] and existing["image_path"]:
-        helpers.delete_upload(existing["image_path"])
-    db.execute(
-        """UPDATE models SET name=?, purpose=?, description=?, filament_amount_g=?,
-             print_time_hr=?, labor_min=?, image_path=?, notes=?, updated_at = datetime('now')
-           WHERE id = ?""",
-        (data["name"], data["purpose"], data["description"], data["filament_amount_g"],
-         data["print_time_hr"], data["labor_min"], data["image_path"], data["notes"], mid))
-    _write_links(mid, data["filament_ids"], data["filament_grams"])
-    _write_materials(mid, data["materials"])
+    with helpers.image_replacement(existing["image_path"], data["image_path"]), db.get_db() as conn:
+        conn.execute(
+            """UPDATE models SET name=?, purpose=?, description=?, filament_amount_g=?,
+                 print_time_hr=?, labor_min=?, image_path=?, notes=?, updated_at = datetime('now')
+               WHERE id = ?""",
+            (data["name"], data["purpose"], data["description"], data["filament_amount_g"],
+             data["print_time_hr"], data["labor_min"], data["image_path"], data["notes"], mid))
+        _write_links(conn, mid, data["filament_ids"], data["filament_grams"])
+        _write_materials(conn, mid, data["materials"])
     return jsonify(_detail(mid))
 
 

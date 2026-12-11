@@ -167,12 +167,20 @@ async function modelForm(existing) {
       .map((r) => ({ description: r.description.trim(), quantity: r.quantity, unit_cost: r.unit_cost }));
     fd.set("materials", JSON.stringify(mats));
 
-    const url = m.id ? `/api/models/${m.id}` : "/api/models";
-    const promise = m.id ? api.put(url, fd) : api.post(url, fd);
-    promise.then(() => {
-      toast(m.id ? "Model updated." : "Model created.");
-      closeModal();
-      viewModels();
-    }).catch((err) => toast(err.message, "err"));
+    submitOnce(form, async () => {
+      const probe = new URLSearchParams({ name: fd.get("name") || "" });
+      if (m.id) probe.set("editing_id", m.id);
+      const ok = await confirmNoMatch("/api/models/matches?" + probe, (twins) =>
+        `A model named “${twins[0].name}” already exists (#${twins.map((t) => t.id).join(", #")}). Save anyway?\n\n` +
+        "If it is the same model, cancel and edit that one instead.");
+      if (!ok) return;
+      const url = m.id ? `/api/models/${m.id}` : "/api/models";
+      try {
+        await (m.id ? api.put(url, fd) : api.post(url, fd));
+        toast(m.id ? "Model updated." : "Model created.");
+        closeModal();
+        viewModels();
+      } catch (err) { toast(err.message, "err"); }
+    });
   });
 }

@@ -9,8 +9,10 @@ function currentRoute() {
 
 const VIEWS = {
   filaments: viewFilaments,
+  "color-matcher": viewColorMatcher,
   models: viewModels,
   printers: viewPrinters,
+  resources: viewResources,
   settings: viewSettings,
 };
 

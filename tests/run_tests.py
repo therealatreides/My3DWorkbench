@@ -46,7 +46,12 @@ def _run(mod_name):
 
 def main():
     print(f"spool test run — temp env: {_TMP_DIR}\n")
-    for mod_name in ("test_cost", "test_api"):
+    modules = sorted(
+        f[:-3]   # drop '.py' — the file already carries the 'test_' prefix
+        for f in os.listdir(HERE)
+        if f.startswith("test_") and f.endswith(".py") and f != "run_tests.py"
+    )
+    for mod_name in modules:
         try:
             _run(mod_name)
         except Exception:

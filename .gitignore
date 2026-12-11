@@ -1,10 +1,12 @@
 # My 3D Workbench — local artifacts
 uploads/
+exports/
 
 # Local user data (default location for a dev checkout: next to the package)
 My3DWorkbench.db
 My3DWorkbench.db-wal
 My3DWorkbench.db-shm
+resources.json
 
 # Legacy (pre-rename) data files
 spool.db

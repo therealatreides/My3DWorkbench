@@ -49,6 +49,10 @@ def _validate(key, value):
         raise APIError(f"Unknown setting '{key}'. Only the global cost "
                        f"defaults are used: {', '.join(sorted(KNOWN_KEYS))}.")
     value = "" if value is None else str(value).strip()
+    if key == "currency_code":
+        if value and not re.fullmatch(r"[A-Z]{3}", value):
+            raise APIError("currency_code must be three uppercase letters (e.g. USD) or blank.")
+        return key, value
     if key == "maintenance_period_days":
         # Reject, don't coerce: whole positive days (a 100-year upper bound
         # keeps the Printers tab's date math finite), or blank = flag off.
@@ -77,8 +81,8 @@ def _validate(key, value):
             raise APIError(f"Setting '{key}' must be a number (or left blank).")
     return key, value
 
-def _upsert(key, value, description):
-    db.execute(
+def _upsert(conn, key, value, description):
+    conn.execute(
         """INSERT INTO settings (key, value, description, updated_at)
            VALUES (?,?,?,datetime('now'))
            ON CONFLICT(key) DO UPDATE SET value=excluded.value,
@@ -125,8 +129,9 @@ def bulk_update():
     # Validate EVERYTHING before writing anything, so a bad pair in the middle
     # of a bulk request cannot leave a partially-applied update behind.
     clean_pairs = [_validate(key, value) for key, value in payload.items()]
-    for clean_key, clean_value in clean_pairs:
-        _upsert(clean_key, clean_value, "")  # empty description => keep existing
+    with db.get_db() as conn:
+        for clean_key, clean_value in clean_pairs:
+            _upsert(conn, clean_key, clean_value, "")  # empty description => keep existing
     return list_settings()
 
 
@@ -134,7 +139,8 @@ def bulk_update():
 def update_setting(key):
     key, value = _validate(key, helpers.field("value"))
     description = helpers.str_field("description", max_len=500)
-    _upsert(key, value, description)
+    with db.get_db() as conn:
+        _upsert(conn, key, value, description)
     return jsonify(dict(db.query_one("SELECT * FROM settings WHERE key = ?", (key,))))
 
 
@@ -147,10 +153,11 @@ def delete_setting(key):
     component in-process (missing key -> engine fallback of 0), and the next
     restart would reseed the factory value behind the user's back. Resetting
     to the seed value keeps the in-process state and the post-restart state
-    identical, and is exactly what the UI and README describe.
+    identical, and is exactly what the UI and docs/api.md describe.
     """
     if key not in KNOWN_KEYS:
         raise APIError("Setting not found.", 404)
     value, description = SEED_DEFAULTS[key]
-    _upsert(key, value, description)
+    with db.get_db() as conn:
+        _upsert(conn, key, value, description)
     return {"ok": True, "reset_to": value}

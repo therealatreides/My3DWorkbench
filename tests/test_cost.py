@@ -148,7 +148,7 @@ def test_allocation_empty():
 
 # -- full model cost --------------------------------------------------------
 def test_remo_100g_20perkg_readme_example():
-    """README worked example: 100 g of $20/kg @1.1 eff, 15 min @ $20/hr,
+    """docs/cost-engine.md worked example: 100 g of $20/kg @1.1 eff, 15 min @ $20/hr,
     1 print-hour -> total 7.30, suggested 50% = 14.60."""
     s = default_settings()
     model = {"filament_amount_g": 100, "print_time_hr": 1, "labor_min": 15}
@@ -173,7 +173,7 @@ def test_remo_100g_20perkg_readme_example():
 
 
 def test_labor_rate_change_recompute():
-    """README: labour 20 -> 25/hr makes the total move 7.30 -> 8.55."""
+    """docs/cost-engine.md: labour 20 -> 25/hr makes the total move 7.30 -> 8.55."""
     s = default_settings()
     model = {"filament_amount_g": 100, "print_time_hr": 1, "labor_min": 15}
     fil = [{"id": 1, "grams": None, "total_g": 100, "cost_per_spool": 20,

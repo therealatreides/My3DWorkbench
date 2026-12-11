@@ -8,7 +8,8 @@ version = "1.1.0"
 description = "My 3D Workbench — a local 3D-printing workflow manager: filaments, models, printers, and a spreadsheet-port cost engine."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"                 # SPDX expression (PEP 639); `{ text = ... }` is deprecated
+license-files = ["LICENSE*"]
 authors = [{ name = "therealatreides" }]
 dependencies = [
     "Flask>=3.0",

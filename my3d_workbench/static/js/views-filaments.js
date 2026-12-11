@@ -1,8 +1,6 @@
 /* My 3D Workbench — views-filaments.js: list, detail (with related models), create/edit. */
 "use strict";
 
-const FILAMENT_TYPES = ["PLA", "PETG", "ASA", "ABS", "TPU", "NYLON", "PC", "CPETG", "RESIN"];
-
 /* -------------------- list view (with live search + sort) -------------------- */
 let filGridToken = 0;
 let filSearchTimer = null;
@@ -142,19 +140,22 @@ function viewFilaments() {
         <div class="view-sub">Your spool inventory — in stock and out of stock alike.</div>
       </div>
       <div class="spacer"></div>
-      <button class="ghost" data-on="import">📥 Import CSV</button>
       <button class="primary" data-on="add">+ Add filament</button>
-      <button class="ghost" id="fil-select-toggle" data-on="select"
-              title="Select several spools and delete them in one go">☑ Select…</button>
-      <div class="search-row">
-        <input class="search" id="fil-search" type="search" placeholder="Search color or brand…"
-               value="${esc(App.state.filSearch || "")}" autocomplete="off">
-        <select class="sort" id="fil-sort" title="Sort the list (independent of the search)">
-          ${FIL_SORTS.map(([v, label]) =>
-            `<option value="${v}"${v === filSortMode() ? " selected" : ""}>${label}</option>`).join("")}
-        </select>
-        <span class="count-pill" id="fil-count">…</span>
+    </div>
+    <section class="fil-panel" aria-labelledby="fil-tools-title">
+      <h2 id="fil-tools-title">Inventory tools</h2>
+      <div class="fil-tool-list">
+          <button class="ghost" data-on="import">Import CSV</button>
+          <button class="ghost" data-on="export">Export CSV</button>
+          <button class="ghost" data-on="duplicates">Find Duplicates</button>
+          <button class="ghost" data-on="brands">Edit Brands</button>
+          <button class="ghost" data-on="materials">Edit Types</button>
       </div>
+    </section>
+    <section class="fil-panel fil-search-panel" aria-labelledby="fil-find-title">
+      <h2 id="fil-find-title">Search &amp; filter</h2>
+      <input class="search" id="fil-search" type="search" aria-label="Search by color or brand" placeholder="Search color or brand…"
+             value="${esc(App.state.filSearch || "")}" autocomplete="off">
       <div class="filter-row">
         <label class="filter-item" title="Narrow to one brand">Brand
           <select class="filter" id="fil-f-brand"></select></label>
@@ -166,6 +167,16 @@ function viewFilaments() {
           <select class="filter" id="fil-f-stock"></select></label>
         <button class="ghost" id="fil-clear-filters" data-on="clearf" hidden>Clear filters</button>
       </div>
+    </section>
+    <div class="toolbar fil-results" role="group" aria-label="Results controls">
+      <span class="count-pill" id="fil-count">…</span>
+      <div class="spacer"></div>
+      <label class="filter-item">Sort by
+        <select id="fil-sort">${FIL_SORTS.map(([v, label]) =>
+          `<option value="${v}"${v === filSortMode() ? " selected" : ""}>${label}</option>`).join("")}</select>
+      </label>
+      <button class="ghost" id="fil-select-toggle" data-on="select"
+              title="Select several spools and delete them in one go">☑ Select…</button>
     </div>
     <div class="sel-bar" id="fil-selbar" hidden>
       <span class="count-pill" id="fil-selcount">0 of 0 selected</span>
@@ -213,7 +224,11 @@ function viewFilaments() {
     }
   });
   wire(app, { add: () => filamentForm(),
+              brands: () => editFilamentNames('brands'),
+              materials: () => editFilamentNames('materials'),
               import: () => filamentImportModal(),
+              export: (_e, button) => exportFilamentsCsv(button),
+              duplicates: () => filamentDuplicatesModal(),
               select: () => filToggleSelectMode(),
               selall: () => {
                 (App.state.filaments || []).forEach((f) => filSelected.add(f.id));
@@ -273,6 +288,30 @@ async function loadFilFacets(sels) {
 }
 
 /* -------------------- bulk CSV import -------------------- */
+async function exportFilamentsCsv(button) {
+  button.disabled = true;
+  try {
+    const res = await fetch("/api/filaments/export");
+    if (!res.ok) {
+      let message = `Export failed (${res.status})`;
+      try { message = (await res.json()).error || message; } catch { /* not JSON */ }
+      throw new Error(message);
+    }
+    const name = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "")?.[1] || "filaments.csv";
+    const url = URL.createObjectURL(await res.blob());
+    const link = Object.assign(document.createElement("a"), { href: url, download: name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Filaments exported.", "ok");
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function filamentImportModal() {
   const m = openModal(`
     <div class="modal-head">
@@ -287,8 +326,9 @@ function filamentImportModal() {
       Other spellings are fine too (e.g. “Name”, “Material”, “Price”, “Weight (g)”, “Nozzle temperature”).
     </p>
     <p class="hint" style="margin-top:0">
-      Imports are <b>additive</b> — they never modify or delete existing filaments, and
-      rows with problems are skipped with an explanation instead of failing the whole file.
+      Imports are <b>additive</b> — they never modify or delete existing filaments. Rows that repeat
+      an existing spool (same brand, color and type) or an earlier row, and rows with problems,
+      are skipped with an explanation instead of failing the whole file.
     </p>
     <p style="margin:2px 0 10px">
       <a href="/api/filaments/import/template" target="_blank" rel="noopener">⬇ Download a CSV template</a>
@@ -298,6 +338,8 @@ function filamentImportModal() {
       <button class="ghost" data-on="browse">Choose a CSV file…</button>
       <span class="count-pill" id="imp-filename">no file selected</span>
     </div>
+    <label class="dup-option"><input type="checkbox" id="imp-allow-dups">
+      Also import rows whose brand, color and type already exist (normally skipped as duplicates)</label>
     <div id="imp-result"></div>
     <div class="modal-foot">
       <button class="ghost" data-close>Close</button>
@@ -325,6 +367,7 @@ function filamentImportModal() {
       try {
         const fd = new FormData();
         fd.append("file", f);
+        if ($("#imp-allow-dups", m).checked) fd.append("allow_duplicates", "1");
         const res = await api.post("/api/filaments/import", fd);
         renderImportResult(m, res, true);
         viewFilaments();                // refresh the list AND the filter options behind the modal
@@ -592,7 +635,103 @@ function filamentDetail(f) {
   });
 }
 
+async function editFilamentNames(kind) {
+  const brand = kind === 'brands', label = brand ? 'Brand' : 'Type';
+  const modal = openModal(`<div class="modal-head"><h2>Edit ${label}s</h2><button class="icon" data-close aria-label="Close">✕</button></div>
+    <form class="form"><p>Renaming a ${label.toLowerCase()} updates every spool that uses it.</p>
+      <div class="field"><label for="saved-name">Saved ${label.toLowerCase()}</label>
+        <select id="saved-name" disabled><option>Loading…</option></select>
+        <span class="hint" id="lookup-usage" aria-live="polite"></span></div>
+      <div class="field"><label for="new-name">Corrected name</label>
+        <input id="new-name" maxlength="${brand ? 200 : 50}" required disabled></div>
+      <div class="modal-foot"><button type="button" data-close>Cancel</button>
+        <button class="danger" type="button" data-on="deleteName" aria-describedby="lookup-usage" disabled>Delete</button>
+        <button class="primary" type="submit" disabled>Save rename</button></div></form>`);
+  const select = $('#saved-name', modal), input = $('#new-name', modal), save = $('[type=submit]', modal);
+  const remove = $('[data-on=deleteName]', modal), usage = $('#lookup-usage', modal);
+  const path = `/api/filaments/lookups/${kind}`;
+  const setBusy = busy => {
+    select.disabled = input.disabled = save.disabled = busy;
+    remove.disabled = busy || select.selectedOptions[0]?.dataset.count !== '0';
+  };
+  function showSelection() {
+    const count = select.selectedOptions[0].dataset.count;
+    input.value = select.value;
+    usage.textContent = count === '0' ? 'No spools use this name.' : `Used by ${count} spool(s). Only unused names can be deleted.`;
+    setBusy(false);
+  }
+  async function loadNames(preferred) {
+    setBusy(true);
+    try {
+      const names = await api.get(path);
+      if (!modal.isConnected) return;
+      if (!names.length) { select.innerHTML = `<option>No saved ${label.toLowerCase()}s</option>`; input.value = usage.textContent = ''; return; }
+      select.innerHTML = names.map(n => `<option value="${esc(n.name)}" data-count="${esc(n.spool_count)}">${esc(n.name)}</option>`).join('');
+      if (names.some(n => n.name === preferred)) select.value = preferred;
+      showSelection();
+    } catch (err) {
+      if (modal.isConnected) { select.innerHTML = '<option>Could not load names</option>'; toast(err.message, 'err'); }
+    }
+  }
+  select.onchange = showSelection;
+  wire(modal, {deleteName: async () => {
+    const name = select.value;
+    if (remove.disabled || !confirm(`Delete the saved ${label.toLowerCase()} “${name}”?`)) return;
+    setBusy(true);
+    try {
+      await api.del(`${path}?name=${encodeURIComponent(name)}`);
+      toast(`${label} deleted.`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+    if (modal.isConnected) await loadNames(name);
+  }});
+  await loadNames();
+  $('form', modal).onsubmit = async event => {
+    event.preventDefault();
+    const old = select.value;
+    if (save.disabled) return;
+    setBusy(true);
+    try {
+      const result = await api.put(path, {old_name: old, name: input.value});
+      const key = brand ? 'brand' : 'type';
+      if (filFilters()[key] === old) { filFilters()[key] = result.name; rememberFilFilters(); }
+      if (modal.isConnected) { closeModal(); viewFilaments(); }
+      toast(`${label} renamed.`, 'ok');
+    } catch (err) {
+      setBusy(false);
+      toast(err.message, 'err');
+    }
+  };
+}
+
 /* -------------------- create / edit form -------------------- */
+function filamentLookupField(name, label, value, maxLength, required = false) {
+  return `<div class="field"><label for="fil-${name}">${label}${required ? ' *' : ''}</label>
+    <div class="fil-lookup">
+      <input id="fil-${name}" name="${name}" maxlength="${maxLength}" ${required ? 'required' : ''}
+             value="${esc(value || '')}" placeholder="Type or choose…">
+      <select aria-label="Choose a saved ${label.toLowerCase()}" disabled><option value="">Loading…</option></select>
+    </div></div>`;
+}
+
+async function loadFilamentLookupChoices(modal) {
+  try {
+    const {brands, materials} = await api.get('/api/filaments/lookups');
+    if (!modal.isConnected) return;
+    for (const [name, names] of [['type', materials], ['brand', brands]]) {
+      const input = modal.querySelector(`#fil-${name}`), select = input.nextElementSibling;
+      select.innerHTML = `<option value="" disabled>${names.length ? 'Choose a saved value' : 'No saved values'}</option>` +
+        names.map(value => `<option value="${esc(value)}">${esc(value)}</option>`).join('');
+      const sync = () => { select.value = names.includes(input.value) ? input.value : ''; };
+      sync();
+      select.disabled = !names.length;
+      input.addEventListener('input', sync);
+      select.addEventListener('change', () => { input.value = select.value; });
+    }
+  } catch (err) {
+    if (modal.isConnected) toast(`Could not load saved choices. You can still type a name. ${err.message}`, 'err');
+  }
+}
+
 function filamentForm(existing) {
   const f = existing || {};
   const m = openModal(`
@@ -604,11 +743,8 @@ function filamentForm(existing) {
       <div class="form-grid">
         <div class="field"><label>Color name *</label>
           <input name="color_name" required maxlength="100" value="${esc(f.color_name || "")}" placeholder="e.g. Cobalt Blue"></div>
-        <div class="field"><label>Type *</label>
-          <input name="type" list="fil-types" required maxlength="50" value="${esc(f.type || "")}" placeholder="PLA">
-          <datalist id="fil-types">${FILAMENT_TYPES.map((t) => `<option value="${t}">`).join("")}</datalist></div>
-        <div class="field"><label>Brand</label>
-          <input name="brand" maxlength="200" value="${esc(f.brand || "")}"></div>
+        ${filamentLookupField('type', 'Type', f.type, 50, true)}
+        ${filamentLookupField('brand', 'Brand', f.brand, 200)}
         <div class="field"><label>Purchase link</label>
           <input name="purchase_link" type="url" maxlength="500" value="${esc(f.purchase_link || "")}" placeholder="https://…"></div>
         <div class="field"><label>Spool weight (g) *</label>
@@ -618,12 +754,12 @@ function filamentForm(existing) {
         <div class="field"><label>Current stock (g)</label>
           <input name="current_stock_g" type="number" min="0" step="1" value="${f.current_stock_g ?? 0}">
           <span class="hint">0 = out of stock</span></div>
-        <div class="field"><label>Hex color
+        <div class="field"><label for="hex-input">Hex color
           <span class="swatch" id="hex-swatch" hidden></span></label>
           <input name="hex_color" id="hex-input" maxlength="7" value="${esc(f.hex_color || "")}"
                  placeholder="#1a2b3c or blank" pattern="(#[0-9a-fA-F]{6})?" title="6 hex digits, e.g. 1a2b3c or #1a2b3c">
-          <input type="color" id="hex-pick" value="${esc(f.hex_color || "#888888")}"
-                 title="Pick a color" aria-label="Color picker">
+          <input type="color" id="hex-pick" title="Pick a color" aria-label="Color picker" hidden>
+          <button type="button" id="hex-choose">Choose color…</button>
           <span class="hint">Shown as the swatch; blank = not set</span></div>
         <div class="field"><label>Nozzle temp (°C)</label>
           <input name="nozzle_temp_c" type="number" min="0" max="1000" step="1" value="${f.nozzle_temp_c ?? 0}">
@@ -644,13 +780,20 @@ function filamentForm(existing) {
     </form>
   `);
 
+  loadFilamentLookupChoices(m);
+
   // Keep the hex text field, the color picker and the swatch in sync
   // (#1a2b3c, 1A2B3C and the picker all mean the same color — accept all,
   // normalize the text to '#rrggbb' when valid, and blank clears it).
   const hexIn = $("#hex-input", m), hexPick = $("#hex-pick", m), hexSwatch = $("#hex-swatch", m);
+  const choose = $("#hex-choose", m);
+  choose.addEventListener("click", () => hexPick.click());
   const paintHexSwatch = () => {
     const v = hexIn.value.trim();
-    if (/^#[0-9a-f]{6}$/i.test(v)) {
+    const hasColor = /^#[0-9a-f]{6}$/i.test(v);
+    hexPick.hidden = !hasColor;
+    choose.hidden = hasColor;
+    if (hasColor) {
       hexSwatch.style.background = v.toLowerCase();
       hexSwatch.hidden = false;
       hexPick.value = v.toLowerCase();
@@ -676,15 +819,25 @@ function filamentForm(existing) {
 
   $("#fil-form", m).addEventListener("submit", (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);              // includes the picture file
-    const url = f.id ? `/api/filaments/${f.id}` : "/api/filaments";
-    const promise = f.id
-      ? api.put(url, fd)                              // FormData PUT
-      : api.post(url, fd);
-    promise.then(() => {
-      toast(f.id ? "Filament updated." : "Filament added.");
-      closeModal();
-      viewFilaments();
-    }).catch((err) => toast(err.message, "err"));
+    const form = e.target;
+    submitOnce(form, async () => {
+      const fd = new FormData(form);                // includes the picture file
+      const probe = new URLSearchParams({
+        brand: fd.get("brand") || "", color_name: fd.get("color_name") || "", type: fd.get("type") || "",
+      });
+      if (f.id) probe.set("editing_id", f.id);
+      const ok = await confirmNoMatch("/api/filaments/matches?" + probe, (twins) =>
+        `You already have ${twins.length === 1 ? "a spool" : twins.length + " spools"} with this brand, color and type (${
+          twins.map((t) => `#${t.id}, ${grams(t.current_stock_g)} left`).join("; ")}). Save anyway?\n\n` +
+        "If it is the same spool, cancel and edit that one instead.");
+      if (!ok) return;
+      const url = f.id ? `/api/filaments/${f.id}` : "/api/filaments";
+      try {
+        await (f.id ? api.put(url, fd) : api.post(url, fd));   // FormData body
+        toast(f.id ? "Filament updated." : "Filament added.");
+        closeModal();
+        viewFilaments();
+      } catch (err) { toast(err.message, "err"); }
+    });
   });
 }

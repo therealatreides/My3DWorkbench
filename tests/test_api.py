@@ -10,9 +10,11 @@ Run via ``python tests/run_tests.py`` (env is set up there, before import).
 """
 import importlib
 import contextlib
+import csv
 import io
 import json
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -23,6 +25,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), os.pa
 
 from my3d_workbench import create_app           # noqa: E402
 from my3d_workbench import cost as ce           # noqa: E402
+from _guard import require_throwaway_db         # noqa: E402
+
+require_throwaway_db()      # never let these tests touch the user's real database
 
 APP = create_app()
 APP.config["TESTING"] = True
@@ -116,6 +121,14 @@ def test_00_ui_index():
     assert r.status_code == 200
     html = r.get_data(as_text=True)
     assert "My 3D Workbench" in html and "/static/js/app.js" in html
+    assert 'href="#/resources"' in html and "/static/js/views-resources.js" in html
+
+
+def test_00b_resources_are_loaded_from_the_user_json_file():
+    d = get("/api/resources")
+    assert d["resources"] and all({"category", "name", "url", "description"} <= set(row)
+                                  for row in d["resources"])
+    assert os.path.basename(APP.config["RESOURCES_PATH"]) == "resources.json"
 
 
 def test_01_health():
@@ -972,19 +985,49 @@ def test_84_csv_import_row_and_size_limits():
     assert r.status_code == 400 and "too large" in json_body(r)["error"].lower()
 
 
-def test_85_csv_import_additive_duplicates_allowed():
-    before = {f["id"] for f in get("/api/filaments")}
+def _import_raw(text, **fields):
+    return CLIENT.post("/api/filaments/import",
+                       data={"file": (io.BytesIO(text.encode("utf-8")), "spools.csv"), **fields})
+
+
+def test_85_csv_import_skips_duplicates_unless_allowed():
     text = IMPORT_HEADER + "\n" \
            "Twins,PLA,A,1000,20,50,x\n" \
-           "Twins,PLA,A,1000,20,50,y\n"
-    r = _upload_csv(text)
-    assert r["imported"] == 2
-    twins = [x for x in get("/api/filaments") if x["color_name"] == "Twins"]
-    assert len(twins) == 2
-    assert set(t["id"] for t in twins).isdisjoint(before)
-    assert {t["notes"] for t in twins} == {"x", "y"}
-    for t in twins:
-        CLIENT.delete(f"/api/filaments/{t['id']}")
+           "  twins ,pla,a,1000,20,50,y\n" \
+           "Twins,PETG,A,1000,20,50,z\n"
+    created = []
+    try:
+        r = json_body(_import_raw(text))                    # in-file repeat is skipped
+        assert r["imported"] == 2 and r["duplicates_skipped"] == 1
+        assert r["skipped"] == [{"row": 3, "duplicate": True,
+                                 "reason": "duplicate: same brand, color and type as row 2"}]
+        created = [x for x in get("/api/filaments") if x["color_name"].casefold() == "twins"]
+        assert {t["notes"] for t in created} == {"x", "z"}
+
+        again = _import_raw(text)                           # uploading the same file twice
+        assert again.status_code == 400
+        reasons = json_body(again)["skipped"]
+        assert len(reasons) == 3 and all(s["duplicate"] for s in reasons)
+        assert "already in your inventory" in reasons[0]["reason"]
+        assert len([x for x in get("/api/filaments") if x["color_name"].casefold() == "twins"]) == 2
+
+        forced = json_body(_import_raw(text, allow_duplicates="1"))   # explicit override
+        assert forced["imported"] == 3 and forced["duplicates_skipped"] == 0
+        created = [x for x in get("/api/filaments") if x["color_name"].casefold() == "twins"]
+        assert len(created) == 5
+    finally:
+        for t in created:
+            CLIENT.delete(f"/api/filaments/{t['id']}")
+
+
+def test_85b_csv_import_matches_existing_spools_by_normalized_names():
+    existing = _mk_filament("Cafe\u0301 Probe", brand="Brew\u00a0Co", type="PLA")
+    try:
+        text = IMPORT_HEADER + "\nCAF\u00c9 PROBE,pla,brew co,1000,20,50,\n"
+        r = _import_raw(text)
+        assert r.status_code == 400 and json_body(r)["skipped"][0]["duplicate"] is True
+    finally:
+        CLIENT.delete(f"/api/filaments/{existing['id']}")
 
 
 def test_86_csv_import_all_invalid_400_with_rows():
@@ -1004,7 +1047,7 @@ def test_86_csv_import_all_invalid_400_with_rows():
 
 def test_87_csv_template_matches_importer():
     import csv as _csv_mod
-    from my3d_workbench.routes.filaments import HEADER_ALIASES, REQUIRED_COLUMNS
+    from my3d_workbench.filament_csv import HEADER_ALIASES, REQUIRED_COLUMNS
     r = CLIENT.get("/api/filaments/import/template")
     assert r.status_code == 200 and r.mimetype == "text/csv"
     assert "attachment" in r.headers.get("Content-Disposition", "")
@@ -1510,6 +1553,8 @@ def test_100_legacy_schema_migration():
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now')))""")
         leg.execute("INSERT INTO filaments (color_name, type) VALUES ('Legacy', 'PLA')")
+        leg.execute("INSERT INTO filaments (color_name, type, brand) VALUES ('Second', 'pla', ' Bench  Works ')")
+        leg.execute("INSERT INTO filaments (color_name, type, brand) VALUES ('Third', ' PLA ', 'bench works')")
         leg.execute("""CREATE TABLE printers (
             id INTEGER PRIMARY KEY AUTOINCREMENT, manufacturer TEXT NOT NULL DEFAULT '',
             model_name TEXT NOT NULL, bed_size TEXT NOT NULL DEFAULT '',
@@ -1533,6 +1578,13 @@ def test_100_legacy_schema_migration():
         assert r.status_code == 200
         rows = json.loads(r.get_data(as_text=True))
         legacy = next(x for x in rows if x["color_name"] == "Legacy")
+        create_app()  # restart the migrated DB without duplicating names or changing IDs
+        assert json_body(c.get("/api/filaments/lookups")) == {"brands": ["Bench Works"], "materials": ["PLA"]}
+        with sqlite3.connect(p) as check:
+            refs = check.execute("SELECT brand_id, material_id, brand FROM filaments ORDER BY id").fetchall()
+            assert refs[0][0] is None and refs[0][1] is not None
+            assert refs[1] == refs[2] and refs[1][0] is not None
+            assert refs[1][1:] == (refs[0][1], "Bench Works")
         assert legacy["hex_color"] == "" and legacy["bed_temp_c"] == 0.0
         assert legacy["nozzle_temp_c"] == 0.0            # seeded defaults, row intact
         # and the legacy printers table got its last_maintenance column too
@@ -1640,3 +1692,463 @@ def test_111_setting_maintenance_period_reset_and_blank():
     CLIENT.put("/api/settings/maintenance_period_days", json={"value": ""})
     assert settings_map()["maintenance_period_days"] == ""
     CLIENT.put("/api/settings/maintenance_period_days", json={"value": "45"})   # leave it enabled
+
+
+@contextlib.contextmanager
+def rejected_write(operation):
+    """Fail a specific write after validation, using the throwaway DB."""
+    with db() as conn:
+        conn.execute(f"CREATE TRIGGER fail_test_write BEFORE {operation} "
+                     "BEGIN SELECT RAISE(ABORT, 'forced write failure'); END")
+        try:
+            yield
+        except sqlite3.IntegrityError as err:
+            assert str(err) == 'forced write failure'
+        else:
+            raise AssertionError('expected the database write to fail')
+        finally:
+            conn.execute('DROP TRIGGER fail_test_write')
+
+
+def test_113_currency_validation_and_bulk_write_rollback():
+    before = settings_map()
+    for invalid in ('Dollar', 'US1', '<b>', 'eur'):
+        put('/api/settings/currency_code', {'value': invalid}, expected=400)
+    replacement = 'JPY' if before['currency_code'] != 'JPY' else 'EUR'
+    with rejected_write("UPDATE ON settings WHEN NEW.key = 'labor_hourly_rate'"):
+        put('/api/settings', {'currency_code': replacement, 'labor_hourly_rate': '20'})
+    assert settings_map() == before
+
+
+def test_114_model_write_failure_restores_model_links_materials_and_uploads():
+    filament = post('/api/filaments', {'color_name': 'Rollback', 'type': 'PLA',
+                                       'spool_weight_g': 1000, 'cost_per_spool': 10})
+    original = post('/api/models', data={
+        'name': 'Original', 'picture': (io.BytesIO(make_png()), 'original.png'),
+        'filament_ids': str(filament['id']),
+        'materials': json.dumps([{'description': 'original material'}])})
+    url = f"/api/models/{original['id']}"
+    folder = os.path.join(UP_ROOT, 'models')
+    files = set(os.listdir(folder))
+    with rejected_write('INSERT ON model_materials'):
+        put(url, data={'name': 'Changed', 'materials': json.dumps([{'description': 'new'}]),
+                       'picture': (io.BytesIO(make_png()), 'replacement.png')})
+    assert get(url) == original
+    assert set(os.listdir(folder)) == files
+
+
+def _duplicate_group_ids(*ids):
+    wanted = set(ids)
+    return [[f["id"] for f in group] for group in get("/api/filaments/duplicates")
+            if wanted & {f["id"] for f in group}]
+
+
+def _delete_lookup(kind, name):
+    CLIENT.delete(f"/api/filaments/lookups/{kind}", query_string={"name": name})
+
+
+def test_123_lookalike_names_share_one_brand_and_type():
+    spools = [_mk_filament("Unicode  Probe", brand="Caf\u00e9 Probe", type="PLA"),
+              _mk_filament("Unicode Probe", brand="Cafe\u0301 Probe", type="\uff30\uff2c\uff21"),   # NFD, full-width
+              _mk_filament("unicode probe", brand="Caf\u00e9\u200b Probe", type=" pla ")]            # invisible char
+    ids = [s["id"] for s in spools]
+    try:
+        assert {(s["brand"], s["type"], s["color_name"].casefold()) for s in spools} == \
+               {("Caf\u00e9 Probe", "PLA", "unicode probe")}
+        lookups = get("/api/filaments/lookups")
+        assert lookups["brands"].count("Caf\u00e9 Probe") == 1 and lookups["materials"].count("PLA") == 1
+        assert not any(b.startswith("Cafe\u0301") for b in lookups["brands"])
+        assert _duplicate_group_ids(*ids) == [ids]          # and the finder sees them as one group
+
+        before = len(get("/api/filaments"))
+        for field, value in (("type", "\u200b"), ("color_name", "\u200b"), ("color_name", "   ")):
+            body = {"color_name": "Blank probe", "type": "PLA", "spool_weight_g": 1000, "cost_per_spool": 1}
+            body[field] = value
+            assert CLIENT.post("/api/filaments", json=body).status_code == 400, (field, value)
+        assert len(get("/api/filaments")) == before          # nothing half-created
+        assert CLIENT.put("/api/filaments/lookups/brands",
+                          json={"old_name": "Caf\u00e9 Probe", "name": "\u200b"}).status_code == 400
+    finally:
+        for fid in ids:
+            CLIENT.delete(f"/api/filaments/{fid}")
+        _delete_lookup("brands", "Caf\u00e9 Probe")
+
+
+def test_124_lookup_tables_cannot_hold_two_spellings_of_a_name():
+    with db() as c:
+        for table in ("filament_brands", "filament_materials"):
+            c.execute(f"INSERT INTO {table} (name, name_key) VALUES ('Once', 'unique-probe-key')")
+            try:
+                c.execute(f"INSERT INTO {table} (name, name_key) VALUES ('ONCE', 'unique-probe-key')")
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                raise AssertionError(f"{table} accepted a duplicate key")
+            c.execute(f"DELETE FROM {table} WHERE name_key = 'unique-probe-key'")
+            c.commit()
+
+
+def test_124b_parallel_saves_create_each_brand_and_type_once():
+    import threading
+    from my3d_workbench import filament_store
+    errors, ids = [], []
+
+    def worker(n):
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            for i in range(5):
+                variant = ("Race Co", "RACE CO", " race  co ", "Race\u00a0Co")[(n + i) % 4]
+                ids.append(filament_store.save(conn, {
+                    "color_name": f"Race {n}-{i}", "type": ("RaceMat", "racemat")[i % 2], "brand": variant,
+                    "purchase_link": "", "spool_weight_g": 1000, "cost_per_spool": 1, "current_stock_g": 0,
+                    "image_path": "", "notes": "", "hex_color": "", "bed_temp_c": 0, "nozzle_temp_c": 0}))
+        except Exception as err:               # noqa: BLE001 - reported below
+            errors.append(repr(err))
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    try:
+        assert errors == [] and len(ids) == 40
+        lookups = get("/api/filaments/lookups")
+        assert [b.casefold() for b in lookups["brands"]].count("race co") == 1
+        assert [m.casefold() for m in lookups["materials"]].count("racemat") == 1
+    finally:
+        for fid in ids:
+            CLIENT.delete(f"/api/filaments/{fid}")
+        for kind in ("brands", "materials"):
+            for name in get("/api/filaments/lookups")[kind]:
+                if name.casefold() in ("race co", "racemat"):
+                    _delete_lookup(kind, name)
+
+
+def test_125_matches_endpoints_warn_only_for_new_duplicates():
+    from urllib.parse import urlencode
+    spool = _mk_filament("Match Probe", brand="Match Co")
+    other = _mk_filament("Match Other", brand="Match Co")
+    model = post("/api/models", body={"name": "Match Model", "filament_ids": [spool["id"]]})
+    twin = {"brand": "MATCH  co", "color_name": "match\u00a0probe", "type": "pla"}
+    url = lambda **extra: "/api/filaments/matches?" + urlencode({**twin, **extra})
+    try:
+        assert [m["id"] for m in get(url())] == [spool["id"]]
+        assert get(url(editing_id=spool["id"])) == []            # editing the spool itself: nothing new
+        assert [m["id"] for m in get(url(editing_id=other["id"]))] == [spool["id"]]   # renaming into a twin
+        assert [m["id"] for m in get(url(editing_id="junk"))] == [spool["id"]]
+        assert get("/api/filaments/matches?" + urlencode({"brand": "Match Co", "color_name": "Match Other",
+                                                          "type": "PLA", "editing_id": other["id"]})) == []
+        assert get("/api/filaments/matches") == []
+
+        name = "/api/models/matches?" + urlencode({"name": " match\u00a0 MODEL "})
+        assert [m["id"] for m in get(name)] == [model["id"]]
+        assert get(name + "&editing_id=" + str(model["id"])) == []
+        assert get("/api/models/matches?name=") == [] and get("/api/models/matches?name=%E2%80%8B") == []
+        assert get("/api/models/matches?name=Someone+Else") == []
+    finally:
+        CLIENT.delete(f"/api/models/{model['id']}")
+        for s in (spool, other):
+            CLIENT.delete(f"/api/filaments/{s['id']}")
+
+
+def test_128_refresh_names_rekeys_old_lookup_rows_without_merging():
+    from my3d_workbench import filament_store
+    with db() as c:
+        c.execute("INSERT INTO filament_brands (name, name_key) VALUES ('Old\u00a0\uff21', 'old\u00a0\uff41')")
+        c.execute("INSERT INTO filament_brands (name, name_key) VALUES ('Clash', 'clash')")
+        c.execute("INSERT INTO filament_brands (name, name_key) VALUES ('CLASH\u200b', 'clash\u200b')")   # would collide
+        old_id = c.execute("SELECT id FROM filament_brands WHERE name_key='old\u00a0\uff41'").fetchone()[0]
+        c.execute("INSERT INTO filaments (color_name, type, brand, brand_id, spool_weight_g) "
+                  "VALUES ('Rekey Probe', 'PLA', 'Old\u00a0\uff21', ?, 1000)", (old_id,))
+        c.commit()
+        try:
+            for _ in range(2):                                           # idempotent
+                filament_store.refresh_names(c)
+            row = c.execute("SELECT name, name_key FROM filament_brands WHERE id=?", (old_id,)).fetchone()
+            assert tuple(row) == ("Old \uff21", "old a")   # display keeps the typed glyphs; the key folds them
+            assert c.execute("SELECT brand FROM filaments WHERE color_name='Rekey Probe'").fetchone()[0] == "Old \uff21"
+            clash = c.execute("SELECT name, name_key FROM filament_brands WHERE name_key LIKE 'clash%' "
+                              "ORDER BY id").fetchall()
+            assert [tuple(r) for r in clash] == [("Clash", "clash"), ("CLASH\u200b", "clash\u200b")]   # left alone
+        finally:
+            c.execute("DELETE FROM filaments WHERE color_name='Rekey Probe'")
+            c.execute("DELETE FROM filament_brands WHERE name_key IN ('old a', 'clash', 'clash\u200b')")
+            c.commit()
+
+
+def test_126_model_names_are_normalized_when_saved():
+    created = post("/api/models", body={"name": "  Benchy   \u200bBoat  "})
+    try:
+        assert created["name"] == "Benchy Boat"
+        assert CLIENT.post("/api/models", json={"name": "\u200b"}).status_code == 400
+    finally:
+        CLIENT.delete(f"/api/models/{created['id']}")
+
+
+def test_127_demo_seed_runs_once_and_never_again_after_deletions():
+    d = tempfile.mkdtemp(prefix="m3wb-seed-")
+    saved = {k: os.environ.get(k) for k in ("MY3DWORKBENCH_DB", "MY3DWORKBENCH_UPLOADS", "SEED_DEMO")}
+    os.environ.update({"MY3DWORKBENCH_DB": os.path.join(d, "seed.db"),
+                       "MY3DWORKBENCH_UPLOADS": os.path.join(d, "uploads"), "SEED_DEMO": "1"})
+    try:
+        def counts():
+            app = create_app()
+            app.config["TESTING"] = True
+            client = app.test_client()
+            return client, {k: len(json.loads(client.get(f"/api/{k}").get_data(as_text=True)))
+                            for k in ("filaments", "models", "printers")}
+        client, first = counts()
+        assert first == {"filaments": 1, "models": 1, "printers": 1}
+        assert counts()[1] == first                                      # restart: still one of each
+        spool = json.loads(client.get("/api/filaments").get_data(as_text=True))[0]
+        lookups = json.loads(client.get("/api/filaments/lookups").get_data(as_text=True))
+        assert lookups == {"brands": ["Generic"], "materials": ["PLA"]}   # seeded through the lookup path
+        client.delete(f"/api/filaments/{spool['id']}")
+        assert counts()[1] == {"filaments": 0, "models": 1, "printers": 1}   # no demo re-seed
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def test_121_find_duplicate_filaments_ignores_case_and_spacing():
+    a = _mk_filament("Dup Probe", brand="Probe Co")
+    b = _mk_filament("  dup   PROBE ", brand="probe co")
+    other_brand = _mk_filament("Dup Probe", brand="Other Co")
+    other_color = _mk_filament("Dup Probe 2", brand="Probe Co")
+    blank_a = _mk_filament("Blank Probe", brand="")
+    blank_b = _mk_filament("BLANK probe", brand="")
+    ids = [x["id"] for x in (a, b, other_brand, other_color, blank_a, blank_b)]
+    try:
+        groups = _duplicate_group_ids(*ids)
+        assert sorted(groups) == sorted([[a["id"], b["id"]], [blank_a["id"], blank_b["id"]]]), groups
+        group = next(g for g in get("/api/filaments/duplicates") if a["id"] in {f["id"] for f in g})
+        assert all("model_count" in f and f["model_count"] == 0 for f in group)
+    finally:
+        for fid in ids:
+            CLIENT.delete(f"/api/filaments/{fid}")
+    assert _duplicate_group_ids(*ids) == []
+
+
+def test_122_merge_duplicates_moves_model_links_and_cleans_up():
+    png = make_png()
+    keep = _mk_filament("Merge Probe", brand="Merge Co", stock=100)
+    gone1 = post("/api/filaments", data={"color_name": "merge probe", "type": "PLA", "brand": "MERGE CO",
+        "spool_weight_g": "1000", "cost_per_spool": "10", "current_stock_g": "40",
+        "picture": (io.BytesIO(png), "dup.png")})
+    gone2 = _mk_filament("MERGE PROBE", brand="Merge Co", stock=60)
+    stranger = _mk_filament("Merge Probe", brand="Elsewhere")
+    image = os.path.join(UP_ROOT, *gone1["image_path"].split("/"))
+    assert os.path.exists(image)
+    only_dup = post("/api/models", body={"name": "Only dup", "filament_ids": [gone1["id"]]})
+    both_pinned = post("/api/models", body={"name": "Both pinned", "filament_ids": [keep["id"], gone2["id"]],
+        "filament_grams": {str(keep["id"]): 50, str(gone2["id"]): 30}})
+    one_pinned = post("/api/models", body={"name": "One pinned", "filament_ids": [keep["id"], gone2["id"]],
+        "filament_grams": {str(gone2["id"]): 30}})
+    url = "/api/filaments/duplicates/merge"
+    try:
+        for bad in ({}, {"keep_id": True, "remove_ids": [gone1["id"]]}, {"keep_id": keep["id"], "remove_ids": []},
+                    {"keep_id": keep["id"], "remove_ids": [keep["id"]]},
+                    {"keep_id": keep["id"], "remove_ids": [gone1["id"], gone1["id"]]},
+                    {"keep_id": keep["id"], "remove_ids": ["7"]},
+                    {"keep_id": keep["id"], "remove_ids": [gone1["id"]], "add_stock": "yes"}):
+            assert CLIENT.post(url, json=bad).status_code == 400, bad
+        assert CLIENT.post(url, json={"keep_id": keep["id"], "remove_ids": [stranger["id"]]}).status_code == 409
+        assert CLIENT.post(url, json={"keep_id": keep["id"], "remove_ids": [999999]}).status_code == 404
+        assert get(f"/api/filaments/{stranger['id']}")["brand"] == "Elsewhere"          # nothing changed
+
+        result = post(url, {"keep_id": keep["id"], "remove_ids": [gone1["id"], gone2["id"]],
+                            "add_stock": True}, expected=200)
+        assert result == {"ok": True, "kept": keep["id"], "removed": 2}
+        assert get(f"/api/filaments/{keep['id']}")["current_stock_g"] == 200
+        assert CLIENT.get(f"/api/filaments/{gone1['id']}").status_code == 404
+        assert not os.path.exists(image)
+        with db() as c:
+            links = lambda mid: c.execute("SELECT filament_id, grams FROM model_filaments WHERE model_id=?", (mid,)).fetchall()
+            assert [tuple(r) for r in links(only_dup["id"])] == [(keep["id"], None)]
+            assert [tuple(r) for r in links(both_pinned["id"])] == [(keep["id"], 80.0)]
+            assert [tuple(r) for r in links(one_pinned["id"])] == [(keep["id"], None)]
+    finally:
+        for model in (only_dup, both_pinned, one_pinned):
+            CLIENT.delete(f"/api/models/{model['id']}")
+        for spool in (keep, gone1, gone2, stranger):
+            CLIENT.delete(f"/api/filaments/{spool['id']}")
+
+
+def test_120_export_all_filaments_as_csv():
+    spools = [_mk_filament("Export in", brand="Export Brand", stock=500, hex_color="#112233",
+                           nozzle_temp_c=215, notes="=HYPERLINK(1)"),
+              _mk_filament("Export out", brand="", stock=0)]
+    try:
+        response = CLIENT.get("/api/filaments/export?brand=Nope&stock=in")   # filters are ignored
+        assert response.status_code == 200
+        assert response.mimetype == "text/csv"
+        assert re.fullmatch(r'attachment; filename="filaments-\d{4}-\d{2}-\d{2}\.csv"',
+                            response.headers["Content-Disposition"])
+        assert response.headers["Cache-Control"] == "no-store"
+        raw = response.get_data()
+        assert raw.startswith(b"\xef\xbb\xbf")
+        lines = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+        assert len(lines) == len(get("/api/filaments"))          # in and out of stock alike
+        by_name = {row["Color"]: row for row in lines}
+        assert by_name["Export in"]["Hex color"] == "#112233"
+        assert by_name["Export in"]["Nozzle temp (°C)"] == "215"
+        assert by_name["Export in"]["Notes"] == "'=HYPERLINK(1)"
+        assert by_name["Export out"]["Stock (g)"] == "0"
+        assert by_name["Export out"]["Brand"] == ""
+    finally:
+        for spool in spools:
+            CLIENT.delete(f"/api/filaments/{spool['id']}")
+
+
+def test_119_delete_only_unused_lookup_names():
+    fields = {"type": "Sample & Type", "brand": "Delete / Brand", "stock": 0}
+    paths = [("/api/filaments/lookups/brands", fields["brand"]),
+             ("/api/filaments/lookups/materials", fields["type"])]
+    first = _mk_filament("Test deletion", **fields)
+    second = _mk_filament("Another empty spool", **fields)
+    for path, name in paths:
+        assert {"name": name, "spool_count": 2} in get(path)
+        assert CLIENT.delete(path, query_string={"name": name}).status_code == 409
+    CLIENT.delete(f"/api/filaments/{first['id']}")
+    for path, name in paths:
+        assert {"name": name, "spool_count": 1} in get(path)
+    CLIENT.delete(f"/api/filaments/{second['id']}")
+    for path, name in paths:
+        assert {"name": name, "spool_count": 0} in get(path)
+        assert CLIENT.delete(path, query_string={"name": name}).status_code == 200
+        assert CLIENT.delete(path, query_string={"name": name}).status_code == 404
+        assert name not in get("/api/filaments/lookups")[path.split("/")[-1]]
+
+
+def test_118_rename_filament_lookups():
+    spools = [_mk_filament(color, brand="Brnad", type="Pet-Cff") for color in ("Red", "Blue")]
+    other = _mk_filament("Green", brand="Already taken")
+    base = "/api/filaments/lookups/"
+    for kind, old, new, field in (("brands", "Brnad", "Brand Co", "brand"),
+                                  ("materials", "Pet-Cff", "PET-CF", "type")):
+        response = put(base + kind, {"old_name": old, "name": new.replace(" ", "   ")})
+        assert response["name"] == new
+        names = get("/api/filaments/lookups")[kind]
+        assert new in names and old not in names
+        for spool in spools:
+            assert get(f"/api/filaments/{spool['id']}")[field] == new
+    for name, status in ((" already   TAKEN ", 409), (" ", 400), (True, 400), ("x"*201, 400)):
+        assert CLIENT.put(base+"brands", json={"old_name": "Brand Co", "name": name}).status_code == status
+    assert get(f"/api/filaments/{other['id']}")["brand"] == "Already taken"
+    assert put(base+"brands", {"old_name": "Brand Co", "name": "BRAND CO"})["name"] == "BRAND CO"
+    assert CLIENT.put(base+"brands", json={"old_name": "Brnad", "name": "Old"}).status_code == 404
+    for spool in spools:
+        CLIENT.delete(f"/api/filaments/{spool['id']}")
+    assert put(base+"materials", {"old_name": "PET-CF", "name": "Unused CF"})["name"] == "Unused CF"
+
+
+def test_117_filament_lookup_lifecycle():
+    fields = {"color_name": "Lookup sample", "spool_weight_g": 1000, "cost_per_spool": 10,
+              "type": "Test PET+", "brand": " Studio   Weiß "}
+    spool = post("/api/filaments", fields)
+    assert spool["brand"] == "Studio Weiß"
+    _upload_csv(IMPORT_HEADER + "\nLookup import,test pet+,STUDIO WEISS,1000,10,0,\n")
+    imported, = get("/api/filaments?q=Lookup%20import")
+    assert (imported["brand"], imported["type"]) == ("Studio Weiß", "Test PET+")
+    url = f"/api/filaments/{spool['id']}"
+    put(url, dict(fields, brand=" ", type="Test PET-CF"))
+    with db() as conn:
+        assert conn.execute("SELECT brand_id FROM filaments WHERE id=?", (spool["id"],)).fetchone()[0] is None
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            conn.execute("DELETE FROM filament_materials WHERE name='Test PET-CF'")
+        except sqlite3.IntegrityError:
+            pass
+        else:
+            raise AssertionError("deleted a material referenced by a spool")
+    before = get("/api/filaments/lookups")
+    assert before["brands"].count("Studio Weiß") == 1
+    assert {"Test PET+", "Test PET-CF"} <= set(before["materials"])
+    assert CLIENT.post("/api/filaments/lookups", json={"name": "Nope"}).status_code == 405
+    for fid in (spool["id"], imported["id"]):
+        assert CLIENT.delete(f"/api/filaments/{fid}").status_code == 200
+    assert get("/api/filaments/lookups") == before
+
+
+def test_115_filament_write_failure_preserves_original_upload():
+    fields = {'color_name': 'Original', 'type': 'PLA', 'spool_weight_g': '1000', 'cost_per_spool': '10'}
+    original = post('/api/filaments', data={**fields, 'picture': (io.BytesIO(make_png()), 'old.png')})
+    folder = os.path.join(UP_ROOT, 'filaments')
+    files = set(os.listdir(folder))
+    url = f"/api/filaments/{original['id']}"
+    with rejected_write('UPDATE ON filaments'):
+        put(url, data={**fields, 'picture': (io.BytesIO(make_png()), 'replacement.png')})
+    assert get(url)['image_path'] == original['image_path']
+    assert set(os.listdir(folder)) == files
+
+
+def test_112_non_local_clients_are_rejected_with_403():
+    """Source-IP guard: loopback/private/link-local clients pass, any
+    public (WAN-reachable) address is a 403 with the usual JSON envelope —
+    even /api/health, even as an IPv4-mapped IPv6, even when the request
+    body is a mutation. Unparseable remote addresses are denied too."""
+    from my3d_workbench import netguard
+
+    # pure classifier: the allow-list is local ranges only
+    allowed = ("127.0.0.1", "10.0.0.8", "172.16.4.2", "192.168.1.50",
+               "169.254.10.2", "::1", "fc00::7", "fe80::1",
+               "::ffff:10.0.0.8", "::ffff:192.168.2.1")
+    for ip in allowed:
+        assert netguard.is_local_address(ip), f"{ip} must be allowed"
+    denied = ("8.8.8.8", "203.0.113.5", "192.0.2.1", "62.0.10.7", "999.1.1.1",
+              "::ffff:8.8.8.8", "2001:4860:4860::8888", "", "not-an-ip", None)
+    for ip in denied:
+        assert not netguard.is_local_address(ip), f"{ip!r} must be denied"
+
+    # local clients still work (default test-client REMOTE_ADDR is 127.0.0.1)
+    assert CLIENT.get("/api/health").status_code == 200
+    r = CLIENT.get("/api/health", environ_overrides={"REMOTE_ADDR": "192.168.1.99"})
+    assert r.status_code == 200
+
+    # public clients — read, mutation, mapped-IPv6, garbage — all 403
+    for remote in ("203.0.113.5", "8.8.8.8", "::ffff:8.8.8.8", "garbage-host"):
+        r = CLIENT.get("/api/health", environ_overrides={"REMOTE_ADDR": remote})
+        assert r.status_code == 403, (remote, r.status_code)
+        body = json.loads(r.get_data(as_text=True))
+        assert set(body) == {"error"} and "Access denied" in body["error"]
+    r = CLIENT.post("/api/filaments", json={"name": "hax",
+                                            "manufacturer": "x", "material": "PLA",
+                                            "weight_g": "1000", "unit_cost": "20"},
+                    environ_overrides={"REMOTE_ADDR": "8.8.8.8"})
+    assert r.status_code == 403, r.get_data(as_text=True)
+
+
+def test_116_settings_descriptions_drop_sheet_reference_and_preserve_edits():
+    """Settings page no longer cites the source worksheet: a fresh registry is
+    clean, an existing row still holding the old default is rebased to the clean
+    wording on the next start, and a description the user customised survives."""
+    from my3d_workbench import db as _db
+
+    # Fresh install: no stored description references the source worksheet.
+    for row in get("/api/settings")["settings"]:
+        assert "sheet" not in row["description"].lower(), row["description"]
+        assert "Adv. Inputs" not in row["description"], row["description"]
+
+    key = "annual_maintenance_cost"
+    old = "Estimated repair & maintenance cost per year (sheet: Adv. Inputs C18)."
+    clean = "Estimated repair & maintenance cost per year."
+
+    # A row still carrying the old default is rebased onto the clean wording...
+    put(f"/api/settings/{key}", {"value": "75", "description": old})
+    _db.init_app(APP)
+    assert get(f"/api/settings/{key}")["description"] == clean
+
+    # ...while a description the user actually customised is left untouched.
+    put(f"/api/settings/{key}", {"value": "75", "description": "my own note"})
+    _db.init_app(APP)
+    assert get(f"/api/settings/{key}")["description"] == "my own note"
+
+    # Restore the pristine seeded row so later tests see the factory state.
+    assert CLIENT.delete(f"/api/settings/{key}").status_code == 200
+    assert get(f"/api/settings/{key}")["description"] == clean

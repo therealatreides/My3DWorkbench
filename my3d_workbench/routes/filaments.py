@@ -1,13 +1,12 @@
-"""Filament CRUD + cross-reference (related models) + bulk CSV import."""
-import csv
-import io
-import math
-import re
+"""Filament CRUD + cross-reference (related models) + bulk CSV import/export."""
+from datetime import date
 
 from flask import Blueprint, Response, jsonify, request
 
 from .. import db
 from .. import api_helpers as helpers
+from .. import names
+from .. import filament_csv, filament_duplicates, filament_store
 from ..errors import APIError
 
 bp = Blueprint("filaments", __name__, url_prefix="/api/filaments")
@@ -34,6 +33,15 @@ def _get_or_404(fid):
     return row
 
 
+def _display_name_field(name):
+    """Required text, normalized like every saved name (no stray spaces,
+    invisible characters or split accents) and non-empty once normalized."""
+    text = names.display_name(helpers.str_field(name, required=True))
+    if not text:
+        raise APIError(f"Field '{name}' is required.")
+    return text
+
+
 def _parse_payload(existing=None):
     """Validate request fields (NO file I/O yet); returns a dict of column -> value."""
     # max_value keeps this inside SQLite's INTEGER (INT64) bind range after
@@ -45,8 +53,8 @@ def _parse_payload(existing=None):
     if spool_weight_g <= 0:
         raise APIError("spool_weight_g must be greater than 0.")
     data = {
-        "color_name": helpers.str_field("color_name", required=True),
-        "type": (helpers.str_field("type", required=True, max_len=50).upper()),
+        "color_name": _display_name_field("color_name"),
+        "type": helpers.str_field("type", required=True, max_len=50),
         "brand": helpers.str_field("brand", max_len=200),
         "purchase_link": helpers.web_link_field("purchase_link", max_len=500),
         "spool_weight_g": spool_weight_g,
@@ -121,6 +129,40 @@ def list_filaments():
     return jsonify([helpers.filament_to_dict(r) for r in db.query_all(sql, params)])
 
 
+@bp.get("/lookups")
+def list_lookups():
+    """Matcher filter choices, including names no longer used by a spool."""
+    return jsonify({
+        "brands": [r["name"] for r in db.query_all("SELECT name FROM filament_brands ORDER BY name_key")],
+        "materials": [r["name"] for r in db.query_all("SELECT name FROM filament_materials ORDER BY name_key")],
+    })
+
+
+@bp.get("/lookups/<kind>")
+def lookup_usage(kind):
+    return jsonify(filament_store.lookup_usage(db.get_db(), kind))
+
+
+@bp.delete("/lookups/<kind>")
+def delete_lookup(kind):
+    name = request.args.get("name")
+    if not name:
+        raise APIError("A saved name is required.")
+    filament_store.delete_unused(db.get_db(), kind, name)
+    return jsonify(ok=True)
+
+
+@bp.put("/lookups/<kind>")
+def rename_lookup(kind):
+    limit = filament_store.lookup_spec(kind)[3]
+    for field in ('old_name', 'name'):
+        if not isinstance(helpers.field(field), str):
+            raise APIError(f"Field '{field}' must be text.")
+    old_name = helpers.str_field('old_name', required=True, max_len=limit)
+    new_name = helpers.str_field('name', required=True, max_len=limit)
+    return jsonify(name=filament_store.rename(db.get_db(), kind, old_name, new_name))
+
+
 @bp.get("/facets")
 def list_facets():
     """Distinct values for the filaments page's filter dropdowns.
@@ -145,17 +187,10 @@ def list_facets():
 @bp.post("")
 def create_filament():
     data = _parse_payload()
-    cur = db.execute(
-        """INSERT INTO filaments (color_name, type, brand, purchase_link,
-                                  spool_weight_g, cost_per_spool, current_stock_g,
-                                  image_path, notes, hex_color, bed_temp_c, nozzle_temp_c)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (data["color_name"], data["type"], data["brand"], data["purchase_link"],
-         data["spool_weight_g"], data["cost_per_spool"], data["current_stock_g"],
-         data["image_path"], data["notes"], data["hex_color"],
-         data["bed_temp_c"], data["nozzle_temp_c"]))
+    with helpers.image_replacement("", data["image_path"]):
+        fid = filament_store.save(db.get_db(), data)
     return jsonify(helpers.filament_to_dict(
-        db.query_one("SELECT * FROM filaments WHERE id = ?", (cur.lastrowid,)))), 201
+        db.query_one("SELECT * FROM filaments WHERE id = ?", (fid,)))), 201
 
 
 @bp.get("/<int:fid>")
@@ -169,18 +204,8 @@ def get_filament(fid):
 def update_filament(fid):
     existing = _get_or_404(fid)
     data = _parse_payload(existing=existing)
-    if data["image_path"] != existing["image_path"] and existing["image_path"]:
-        helpers.delete_upload(existing["image_path"])
-    db.execute(
-        """UPDATE filaments SET color_name=?, type=?, brand=?, purchase_link=?,
-             spool_weight_g=?, cost_per_spool=?, current_stock_g=?, image_path=?, notes=?,
-             hex_color=?, bed_temp_c=?, nozzle_temp_c=?,
-             updated_at = datetime('now')
-           WHERE id = ?""",
-        (data["color_name"], data["type"], data["brand"], data["purchase_link"],
-         data["spool_weight_g"], data["cost_per_spool"], data["current_stock_g"],
-         data["image_path"], data["notes"], data["hex_color"],
-         data["bed_temp_c"], data["nozzle_temp_c"], fid))
+    with helpers.image_replacement(existing["image_path"], data["image_path"]):
+        filament_store.save(db.get_db(), data, fid)
     return jsonify(helpers.filament_to_dict(
         db.query_one("SELECT * FROM filaments WHERE id = ?", (fid,))))
 
@@ -244,219 +269,13 @@ def bulk_delete_filaments():
 # ---------------------------------------------------------------------------
 # Bulk CSV import
 # ---------------------------------------------------------------------------
+# Parsing and validation live in the pure ``filament_csv`` module
+# (no Flask, no DB - unit-testable on plain text). This route is the
+# humble adapter: read upload, decode, validate, store the dicts.
 
-# Column headings the importer understands. Comparison is case-insensitive
-# and happens after stripping parenthesized units and punctuation, so
-# "Spool Weight (g)", "spool_weight_g" and "SPOOL-WEIGHT" all match.
-HEADER_ALIASES = {
-    "color": "color_name", "color name": "color_name", "name": "color_name",
-    "filament": "color_name", "filament name": "color_name",
-    "hex": "hex_color", "hex color": "hex_color", "color code": "hex_color",
-    "hex code": "hex_color", "hex color code": "hex_color", "color hex": "hex_color",
-    "type": "type", "material": "type", "material type": "type",
-    "brand": "brand", "manufacturer": "brand", "maker": "brand",
-    "purchase link": "purchase_link", "link": "purchase_link", "url": "purchase_link",
-    "web link": "purchase_link", "shop link": "purchase_link", "buy link": "purchase_link",
-    "shop": "purchase_link", "buy": "purchase_link",
-    "spool weight": "spool_weight_g", "spool weight g": "spool_weight_g",
-    "weight": "spool_weight_g", "weight g": "spool_weight_g",
-    "grams": "spool_weight_g", "spool grams": "spool_weight_g",
-    "cost per spool": "cost_per_spool", "cost": "cost_per_spool",
-    "price": "cost_per_spool", "price per spool": "cost_per_spool",
-    "stock": "current_stock_g", "current stock": "current_stock_g",
-    "current stock g": "current_stock_g", "grams left": "current_stock_g",
-    "remaining": "current_stock_g", "remaining g": "current_stock_g",
-    "left": "current_stock_g",
-    "bed temp": "bed_temp_c", "bed temp c": "bed_temp_c",
-    "bed temperature": "bed_temp_c", "bed temp deg c": "bed_temp_c",
-    "bed": "bed_temp_c",
-    "nozzle temp": "nozzle_temp_c", "nozzle temp c": "nozzle_temp_c",
-    "nozzle temperature": "nozzle_temp_c", "nozzle temp deg c": "nozzle_temp_c",
-    "print temp": "nozzle_temp_c", "nozzle": "nozzle_temp_c",
-    "notes": "notes", "note": "notes", "description": "notes",
-    "comment": "notes", "comments": "notes",
-}
-REQUIRED_COLUMNS = ("color_name", "type", "spool_weight_g", "cost_per_spool")
-FIELD_LABELS = {
-    "color_name": "color name", "type": "type", "brand": "brand",
-    "purchase_link": "purchase link", "spool_weight_g": "spool weight (g)",
-    "cost_per_spool": "cost per spool", "current_stock_g": "stock (g)", "notes": "notes",
-    "hex_color": "hex color", "bed_temp_c": "bed temp (°C)",
-    "nozzle_temp_c": "nozzle temp (°C)",
-}
-MAX_LEN = {"color_name": 100, "type": 50, "brand": 200,
-           "purchase_link": 500, "notes": 2000}
-MAX_TEMP_C = 1000          # same cap the JSON API enforces for the temp fields
-MAX_IMPORT_ROWS = 5000
-MAX_CSV_BYTES = 2 * 1024 * 1024          # 2 MB is plenty for a spool list
-
-
-# ----------------------- parsing / validation helpers -----------------------
-
-def _norm_header(h):
-    h = re.sub(r"\(.*?\)", " ", h.lower())
-    return re.sub(r"[^a-z0-9]+", " ", h).strip()
-
-
-def _detect_delimiter(first_line):
-    try:
-        return csv.Sniffer().sniff(first_line, delimiters=",;\t|").delimiter
-    except csv.Error:
-        best, best_n = ",", 0
-        for cand in (",", ";", "\t", "|"):
-            n = first_line.count(cand)
-            if n > best_n:
-                best, best_n = cand, n
-        return best
-
-
-def _clean_number(text):
-    """'$20.00 ' / '1,234' / '15' / '1e5' -> float, or None when not a usable
-    number. Currency symbols, unit suffixes and (US-style) thousands
-    separators are ignored; the decimal point is significant."""
-    t = str(text).strip()
-    if not t:
-        return None
-    # First pass: accept values that are already (near-)valid numbers after
-    # stripping $ / thousands-commas / spaces — this preserves exotic-but-
-    # correct forms like '1e5', which the fallback letter-stripping below
-    # would mangle into 15.0.
-    for cand in (t, t.replace("$", "").replace(",", "").replace(" ", "")):
-        try:
-            v = float(cand)
-        except ValueError:
-            continue
-        return v if math.isfinite(v) else None
-    # Fallback: drop currency symbols, letters/units and anything else
-    # non-numeric, then try once more.
-    t2 = re.sub(r"[^\d.\-+]", "", t)
-    if t2 in ("", ".", "+", "-", "+.", "-.", "-+"):
-        return None
-    try:
-        v = float(t2)
-    except ValueError:
-        return None
-    return v if math.isfinite(v) else None
-
-
-def _parse_csv(text):
-    """Validate the whole file BEFORE importing anything. Returns
-    (data_rows, colmap, unknown_headers) or raises APIError(400)."""
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        raise APIError("The CSV file is empty.", 400)
-    delimiter = _detect_delimiter(lines[0])
-    rows = [r for r in csv.reader(io.StringIO(text), delimiter=delimiter)
-            if any(str(c).strip() for c in r)]
-    if len(rows) < 2:
-        raise APIError("The CSV has no data rows (a header row plus at least "
-                       "one filament row is expected).", 400)
-    raw_header = [str(h).strip() for h in rows[0]]
-    colmap, unknown = {}, []
-    for idx, h in enumerate(raw_header):
-        norm = _norm_header(h)
-        if not norm:
-            continue
-        if norm in HEADER_ALIASES:
-            colmap.setdefault(HEADER_ALIASES[norm], (idx, h or FIELD_LABELS[HEADER_ALIASES[norm]]))
-        else:
-            unknown.append(h)
-    missing = [c for c in REQUIRED_COLUMNS if c not in colmap]
-    if missing:
-        pretty = "; ".join(
-            "a {0} column (e.g. “{1}”)".format(
-                FIELD_LABELS[c],
-                next(i for i, v in HEADER_ALIASES.items() if v == c))
-            for c in missing)
-        raise APIError("Unrecognized CSV header — missing: " + pretty + ". "
-                       "Download the template to see the expected columns.", 400)
-    data_rows = rows[1:]
-    if len(data_rows) > MAX_IMPORT_ROWS:
-        raise APIError(f"Too many rows ({len(data_rows)}). "
-                       f"Maximum is {MAX_IMPORT_ROWS}.", 400)
-    return data_rows, colmap, unknown
-
-
-def _parse_row(row, colmap):
-    """Validate one data row. Returns (values_dict, None) or (None, reason)."""
-    def get(field):
-        cell = colmap.get(field)
-        if cell is None:
-            return None
-        idx, _label = cell
-        return str(row[idx]).strip() if idx < len(row) else ""
-
-    color = get("color_name")
-    if not color:
-        return None, f"missing required value “{FIELD_LABELS['color_name']}”"
-    if len(color) > MAX_LEN["color_name"]:
-        return None, f"{FIELD_LABELS['color_name']} exceeds {MAX_LEN['color_name']} characters"
-
-    ftype = get("type")
-    if not ftype:
-        return None, f"missing required value “{FIELD_LABELS['type']}”"
-    if len(ftype) > MAX_LEN["type"]:
-        return None, f"{FIELD_LABELS['type']} exceeds {MAX_LEN['type']} characters"
-
-    def num(field, required, minimum, maximum=None):
-        raw = get(field)
-        if raw is None or raw == "":
-            if required:
-                return None, f"missing required number “{FIELD_LABELS[field]}”"
-            return 0.0, None
-        v = _clean_number(raw)
-        if v is None:
-            return None, f"“{FIELD_LABELS[field]}” must be a number (got “{raw[:40]}”)"
-        if v < minimum:
-            return None, f"“{FIELD_LABELS[field]}” must be at least {minimum:g}"
-        if maximum is not None and v > maximum:
-            return None, f"“{FIELD_LABELS[field]}” is too large (max {maximum:g})"
-        if v > 1e12:
-            return None, f"“{FIELD_LABELS[field]}” is too large"
-        return v, None
-
-    weight, err = num("spool_weight_g", True, 1)
-    if err:
-        return None, err
-    cost, err = num("cost_per_spool", True, 0)
-    if err:
-        return None, err
-    stock, err = num("current_stock_g", False, 0)
-    if err:
-        return None, err
-    bed_temp, err = num("bed_temp_c", False, 0, MAX_TEMP_C)
-    if err:
-        return None, err
-    nozzle_temp, err = num("nozzle_temp_c", False, 0, MAX_TEMP_C)
-    if err:
-        return None, err
-
-    hex_raw = get("hex_color") or ""
-    if hex_raw:
-        if not helpers.HEX_COLOR_RE.match(hex_raw):
-            return None, (f"“{FIELD_LABELS['hex_color']}” must be 6 hex digits "
-                          f"like 1a2b3c or #1a2b3c (got “{hex_raw[:20]}”, or blank)")
-        hex_color = "#" + hex_raw.lstrip("#").lower()
-    else:
-        hex_color = ""
-
-    brand = get("brand") or ""
-    if len(brand) > MAX_LEN["brand"]:
-        return None, f"{FIELD_LABELS['brand']} exceeds {MAX_LEN['brand']} characters"
-    link = get("purchase_link") or ""
-    if len(link) > MAX_LEN["purchase_link"]:
-        return None, f"{FIELD_LABELS['purchase_link']} exceeds {MAX_LEN['purchase_link']} characters"
-    if link and not helpers.WEB_LINK_RE.match(link):
-        return None, f"{FIELD_LABELS['purchase_link']} must be an http(s):// link (or blank)"
-    notes = get("notes") or ""
-    if len(notes) > MAX_LEN["notes"]:
-        return None, f"{FIELD_LABELS['notes']} exceeds {MAX_LEN['notes']} characters"
-
-    return {"color_name": color, "type": ftype.upper(), "brand": brand,
-            "purchase_link": link, "spool_weight_g": int(round(weight)),
-            "cost_per_spool": cost, "current_stock_g": stock, "notes": notes,
-            "hex_color": hex_color, "bed_temp_c": bed_temp, "nozzle_temp_c": nozzle_temp}, None
-
+#: Transport cap on the uploaded file (an I/O concern, so it lives here in
+#: the route rather than the pure parsing module). 2 MB is plenty for a spool list.
+MAX_CSV_BYTES = 2 * 1024 * 1024
 
 # ---------------------------- endpoints ----------------------------
 
@@ -467,6 +286,85 @@ TEMPLATE_CSV = (
     "0057b7,60,210,Primes well\n"
     "Sail,ASA,Sample Spools,750,15.50,0,,,80,260,\n"
 )
+
+
+def _id_field(raw, name):
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= 2**63 - 1:
+        raise APIError(f"'{name}' must be a positive whole-number id.", 400)
+    return raw
+
+
+@bp.get("/matches")
+def matching_filaments():
+    """Spools that match ?brand=&color_name=&type= (same rules as the duplicate
+    finder). With ?editing_id= the spool being edited is ignored, and nothing
+    is reported when the edit leaves its identity unchanged — so the add/edit
+    form warns only when a save would create or newly cause a duplicate."""
+    probe = {"brand": request.args.get("brand", ""),
+             "color_name": request.args.get("color_name", ""),
+             "type": request.args.get("type", "")}
+    wanted = filament_duplicates.duplicate_key(probe)
+    editing = request.args.get("editing_id", type=int)
+    rows = db.query_all(
+        "SELECT id, brand, color_name, type, current_stock_g FROM filaments ORDER BY id")
+    if any(r["id"] == editing and filament_duplicates.duplicate_key(r) == wanted for r in rows):
+        return jsonify([])
+    return jsonify([dict(r) for r in rows
+                    if r["id"] != editing and filament_duplicates.duplicate_key(r) == wanted])
+
+
+@bp.get("/duplicates")
+def list_duplicates():
+    """Groups of spools sharing brand + color name + type (case-insensitive)."""
+    rows = db.query_all(
+        "SELECT f.*, (SELECT COUNT(*) FROM model_filaments mf WHERE mf.filament_id = f.id)"
+        " AS model_count FROM filaments f ORDER BY f.id")
+    groups = filament_duplicates.group_duplicates(rows)
+    return jsonify([[helpers.filament_to_dict(r) for r in group] for group in groups])
+
+
+@bp.post("/duplicates/merge")
+def merge_duplicates():
+    """Keep one spool of a duplicate group and delete the others.
+
+    Body: {"keep_id": 3, "remove_ids": [4, 5], "add_stock": false}. Models
+    that used a removed spool use the kept one; with add_stock the removed
+    spools' remaining grams are added to the kept spool.
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise APIError('Expected {"keep_id": …, "remove_ids": […]}.', 400)
+    keep_id = _id_field(payload.get("keep_id"), "keep_id")
+    remove = payload.get("remove_ids")
+    if not isinstance(remove, list) or not 1 <= len(remove) <= MAX_BULK_DELETE_IDS:
+        raise APIError(f"'remove_ids' must list 1 to {MAX_BULK_DELETE_IDS} ids.", 400)
+    remove_ids = [_id_field(raw, "remove_ids") for raw in remove]
+    if len(set(remove_ids)) != len(remove_ids) or keep_id in remove_ids:
+        raise APIError("Each filament may appear once, and the kept one cannot be removed.", 400)
+    add_stock = payload.get("add_stock", False)
+    if not isinstance(add_stock, bool):
+        raise APIError("'add_stock' must be true or false.", 400)
+    for path in filament_store.merge_duplicates(db.get_db(), keep_id, remove_ids, add_stock):
+        helpers.delete_upload(path)
+    return jsonify(ok=True, kept=keep_id, removed=len(remove_ids))
+
+
+@bp.get("/export")
+def export_filaments():
+    """Download every filament (in or out of stock) as a CSV file.
+
+    Ignores the list filters: this is a full backup/review copy. Uses the
+    importer's own headings and a UTF-8 BOM so Excel opens accents correctly.
+    """
+    rows = db.query_all(
+        "SELECT * FROM filaments ORDER BY type, color_name, brand, id")
+    body = "\ufeff" + filament_csv.export_csv(rows)
+    return Response(
+        body,
+        mimetype="text/csv",
+        headers={"Content-Disposition":
+                 f'attachment; filename="filaments-{date.today().isoformat()}.csv"',
+                 "Cache-Control": "no-store"})
 
 
 @bp.get("/import/template")
@@ -483,8 +381,10 @@ def import_template():
 def import_filaments():
     """Bulk-create filaments from an uploaded CSV (multipart field ``file``).
 
-    Import is ADDITIVE — it never modifies or deletes existing filaments;
-    duplicate color names are allowed. Rows that don't validate are skipped
+    Import is ADDITIVE — it never modifies or deletes existing filaments.
+    A row whose brand + color + type already exists (in the inventory or
+    earlier in the file) is skipped as a duplicate unless the form field
+    ``allow_duplicates`` is true. Rows that don't validate are skipped
     with a per-row reason, so a mostly-good file still imports its good rows.
     """
     f = request.files.get("file")
@@ -497,24 +397,26 @@ def import_filaments():
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("latin-1")    # Excel's other favorite
-    data_rows, colmap, unknown = _parse_csv(text)
+    data_rows, colmap, unknown = filament_csv.parse_csv(text)
 
     imported = 0
     skipped = []
+    allow_duplicates = (request.form.get("allow_duplicates") or "").lower() in ("1", "true", "on", "yes")
+    # key -> where this spool was first seen ("your inventory" or a CSV row)
+    seen = {filament_duplicates.duplicate_key(r): "already in your inventory"
+            for r in db.query_all("SELECT brand, color_name, type FROM filaments")}
     for n, row in enumerate(data_rows, start=2):     # 1-based, past the header
-        vals, err = _parse_row(row, colmap)
+        vals, err = filament_csv.parse_row(row, colmap)
         if err:
             skipped.append({"row": n, "reason": err})
             continue
-        db.execute(
-            """INSERT INTO filaments (color_name, type, brand, purchase_link,
-                                      spool_weight_g, cost_per_spool, current_stock_g,
-                                      image_path, notes, hex_color, bed_temp_c, nozzle_temp_c)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (vals["color_name"], vals["type"], vals["brand"], vals["purchase_link"],
-             vals["spool_weight_g"], vals["cost_per_spool"], vals["current_stock_g"],
-             "", vals["notes"], vals["hex_color"],
-             vals["bed_temp_c"], vals["nozzle_temp_c"]))
+        key = filament_duplicates.duplicate_key(vals)
+        if key in seen and not allow_duplicates:
+            skipped.append({"row": n, "duplicate": True,
+                            "reason": f"duplicate: same brand, color and type {seen[key]}"})
+            continue
+        seen.setdefault(key, f"as row {n}")
+        filament_store.save(db.get_db(), dict(vals, image_path=""))
         imported += 1
 
     if imported == 0:
@@ -522,4 +424,5 @@ def import_filaments():
                        "problems below.", 400,
                        details={"skipped": skipped, "unknown_headers": unknown})
     return jsonify({"imported": imported, "skipped": skipped,
+                    "duplicates_skipped": sum(1 for s in skipped if s.get("duplicate")),
                     "total_rows": len(data_rows), "unknown_headers": unknown}), 201

@@ -218,6 +218,7 @@ async function printerForm(existing) {
       closeModal();
       viewPrinters();
     };
-    (p.id ? api.put(url, fd) : api.post(url, fd)).then(done).catch((err) => toast(err.message, "err"));
+    submitOnce(e.target, () => (p.id ? api.put(url, fd) : api.post(url, fd)).then(done)
+      .catch((err) => toast(err.message, "err")));
   });
 }

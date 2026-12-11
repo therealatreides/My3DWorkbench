@@ -1,5 +1,6 @@
 # My 3D Workbench — 3D Prints Management
-# Only runtime dependency is Flask. The WSGI server (waitress) is optional:
-# the CLI falls back to Flask's built-in server when it isn't installed.
+# Runtime dependencies: Flask + waitress (the production WSGI server).
+# waitress is required — the CLI starts it directly and fails loudly if it is
+# missing (there is no Flask dev-server fallback).
 Flask>=3.0
 waitress>=3.0
